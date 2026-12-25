@@ -25,7 +25,8 @@ import { classTeacherEmails, pickClassColor } from './model.js';
 export function decodeCsvBytes(buf) {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   try {
-    return stripBom(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    // NFC: an accent stored apart from its letter has no glyph on the device.
+    return stripBom(new TextDecoder('utf-8', { fatal: true }).decode(bytes)).normalize('NFC');
   } catch {
     // Not valid UTF-8 → assume the Windows/Latin-1 the academic system emits.
     return stripBom(new TextDecoder('windows-1252').decode(bytes));

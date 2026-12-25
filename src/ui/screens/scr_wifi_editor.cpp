@@ -10,7 +10,6 @@
 #include "ui/ui_state.h"
 #include "services/wifi_extern.h"
 #include "ui/components/keyboard.h"
-#include "WiFi.h"
 #include "ui/components/toast.h"
 
 static shell_t s_sh;
@@ -19,20 +18,22 @@ static lv_obj_t* s_pass_val = nullptr;
 static lv_obj_t* s_btn = nullptr;
 static lv_obj_t* s_btn_label = nullptr;
 static lv_obj_t* s_status = nullptr;
+static lv_obj_t* s_update_url = nullptr;  // under it: where to send a class update
 
 // extern wifi
 static lv_obj_t* s_wifi_name = nullptr;
 static lv_obj_t* s_wifi_pass = nullptr;
 static lv_obj_t* s_wifi_bnt = nullptr;
 static lv_obj_t* s_wifi_status = nullptr;
+static lv_obj_t* s_wifi_forget = nullptr;
+static lv_obj_t* s_wifi_eye = nullptr;
 static lv_timer_t* s_wifi_poll = nullptr;
-static uint8_t s_wifi_poll_ticks = 0;
 
 // Debug: keep the AP + file server up while the professor uses other screens.
 // Runtime-only and off at every boot — an unauthenticated file manager must
 // never come back on its own after a restart.
 static bool s_background = false;
-static void refresh_state(void);static void refresh_state(void);
+static void refresh_state(void);
 
 // Starts/stops the file server to match the AP state. The server runs on its
 // own task (see file_server.h), so nothing has to be pumped from here.
@@ -74,7 +75,11 @@ static void refresh_state(void) {
         snprintf(msg, sizeof(msg), LV_SYMBOL_OK "  http://%s", ip);
         lv_label_set_text(s_status, msg);
         lv_obj_set_style_text_color(s_status, lv_color_hex(THEME_SUCCESS), 0);
+        snprintf(msg, sizeof(msg), "To add students to a class, open\nhttp://%s/update", ip);
+        lv_label_set_text(s_update_url, msg);
+        lv_obj_remove_flag(s_update_url, LV_OBJ_FLAG_HIDDEN);
     } else {
+        lv_obj_add_flag(s_update_url, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(s_btn_label, LV_SYMBOL_WIFI "  Start Access Point");
         lv_obj_set_style_bg_color(s_btn, lv_color_hex(THEME_PRIMARY), 0);  // blue = off
         lv_label_set_text(s_status, "Access point is off.");
@@ -85,29 +90,71 @@ static void refresh_state(void) {
     sync_file_server(running);                               // serve the file manager while up
 }
 
-// check wifi connection status
-static void wifi_poll(lv_timer_t*){
-    if(wifi_is_connected()){
-        char ip[16];
+// What the external-network card says when nothing is in progress: the link if
+// there is one, else the saved network, else nothing.
+static void show_wifi_idle_status(void) {
+    char ssid[33];
+    bool saved = wifi_saved_ssid(ssid, sizeof(ssid));
+    char msg[96];
+    if (wifi_is_connected()) {
+        char ip[16], on[33];
         wifi_ip(ip, sizeof(ip));
-        char msg[64];
-        snprintf(msg, sizeof(msg), LV_SYMBOL_OK " Connected: %s", ip);
-        lv_label_set_text(s_wifi_status, msg);
-        lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(THEME_SUCCESS), 0);
-        lv_timer_delete(s_wifi_poll);
-        s_wifi_poll = nullptr;
-    } else if (WiFi.status() == WL_CONNECT_FAILED || WiFi.status() == WL_NO_SSID_AVAIL ||
-               ++s_wifi_poll_ticks >= 40) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), LV_SYMBOL_WARNING "  Connection failed (%d)",
-                 (int)WiFi.status());
-        lv_label_set_text(s_wifi_status, msg);
-        lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(THEME_DANGER), 0);
-        wifi_disconnect();
+        bool named = wifi_current_ssid(on, sizeof(on));  // not always the saved one
+        snprintf(msg, sizeof(msg), LV_SYMBOL_OK "  Connected to %s (%s)", named ? on : "network",
+                 ip);
+        lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(THEME_SUCCESS_TEXT), 0);
+    } else if (saved) {
+        snprintf(msg, sizeof(msg), "Saved network: %s (not connected)", ssid);
+        lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(THEME_MUTED), 0);
+    } else {
+        msg[0] = '\0';
+    }
+    lv_label_set_text(s_wifi_status, msg);
+    if (s_wifi_forget) {
+        if (saved || wifi_is_connected()) {
+            lv_obj_remove_flag(s_wifi_forget, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_wifi_forget, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+static void stop_wifi_poll(void) {
+    if (s_wifi_poll) {
         lv_timer_delete(s_wifi_poll);
         s_wifi_poll = nullptr;
     }
+}
 
+static void wifi_poll(lv_timer_t*);
+
+// Shows where the attempt stands, and keeps looking while it runs. The attempt
+// itself is the service's (services/wifi_extern): it ends the same way whether or
+// not this screen is up to see it.
+static void show_wifi_attempt(void) {
+    switch (wifi_try_state()) {
+        case WIFI_TRY_RUNNING:
+            lv_label_set_text(s_wifi_status, LV_SYMBOL_WIFI "  Connecting...");
+            lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(THEME_MUTED), 0);
+            if (!s_wifi_poll) s_wifi_poll = lv_timer_create(wifi_poll, 500, nullptr);
+            return;
+        case WIFI_TRY_FAILED: {
+            char msg[64];
+            snprintf(msg, sizeof(msg), LV_SYMBOL_WARNING "  Could not connect: %s",
+                     wifi_fail_reason());
+            lv_label_set_text(s_wifi_status, msg);
+            lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(THEME_DANGER), 0);
+            break;
+        }
+        default:
+            show_wifi_idle_status();
+            break;
+    }
+    stop_wifi_poll();
+}
+
+static void wifi_poll(lv_timer_t*) {
+    if (wifi_try_state() != WIFI_TRY_RUNNING) show_wifi_attempt();
 }
 
 // connect with external wifi
@@ -115,28 +162,32 @@ static void wifi_connect_cb(lv_event_t*){
     const char* name = lv_textarea_get_text(s_wifi_name);
     const char* password = lv_textarea_get_text(s_wifi_pass);
     if (!name[0]) {
-        ui_toast_show("Digite o nome da rede", false);
+        ui_toast_show("Enter the network name", false);
         return;
     }
+    keyboard_hide();  // it covers the status line this is about to update
 
     if (wifi_ap_is_running()) {
         wifi_ap_stop();
         refresh_state();
     }
 
-    lv_label_set_text(s_wifi_status, LV_SYMBOL_WIFI "  Connecting...");
-    lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(THEME_MUTED), 0);
     wifi_connect(name, password);
+    show_wifi_attempt();
+}
 
-    if (s_wifi_poll) lv_timer_delete(s_wifi_poll);
-    s_wifi_poll_ticks = 0;
-    s_wifi_poll = lv_timer_create(wifi_poll, 500, nullptr);
+static void wifi_forget_cb(lv_event_t*) {
+    stop_wifi_poll();
+    wifi_forget();
+    show_wifi_idle_status();
+    ui_toast_show("Network forgotten", true);
 }
 
 static void toggle_cb(lv_event_t*) {
     if (wifi_ap_is_running()) {
         wifi_ap_stop();
         refresh_state();
+        show_wifi_idle_status();  // no longer "while the access point is on"
         return;
     }
 
@@ -148,7 +199,16 @@ static void toggle_cb(lv_event_t*) {
     lv_obj_set_style_text_color(s_status, lv_color_hex(THEME_MUTED), 0);
     lv_refr_now(NULL);
 
-     if (wifi_is_connected()) wifi_disconnect();
+    // Starting the AP takes the radio away from any station link or attempt.
+    if (wifi_try_state() == WIFI_TRY_RUNNING) {
+        stop_wifi_poll();
+        wifi_cancel();
+        lv_label_set_text(s_wifi_status, "");
+    } else if (wifi_is_connected()) {
+        wifi_disconnect();
+        lv_label_set_text(s_wifi_status, "Disconnected while the access point is on.");
+        lv_obj_set_style_text_color(s_wifi_status, lv_color_hex(THEME_MUTED), 0);
+    }
 
     if (!wifi_ap_start()) {
         lv_label_set_text(s_status, LV_SYMBOL_WARNING " Failed to start (WiFi companion available?)");
@@ -179,7 +239,9 @@ static lv_obj_t* create(void) {
 
     lv_obj_t* intro = ui_make_card(body);
     lv_obj_t* it = ui_make_label(
-        intro, "Start the access point, then connect from a computer to edit files (debug).",
+        intro,
+        "Start the access point, then connect a computer to it to update a class or edit files "
+        "(debug).",
         THEME_MUTED, &lv_font_montserrat_14);
     lv_label_set_long_mode(it, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(it, LV_PCT(100));
@@ -205,7 +267,12 @@ static lv_obj_t* create(void) {
     lv_textarea_set_password_mode(s_wifi_pass, true);
 
     lv_obj_t* show_btn = lv_button_create(wifi_card);
+    lv_obj_add_style(show_btn, &theme_style_btn_outline, 0);
+    lv_obj_set_size(show_btn, 72, 56);  // a real touch target, not content-sized
+    ui_add_press_feedback(show_btn);
     lv_obj_t* show_icon = lv_label_create(show_btn);
+    lv_obj_center(show_icon);
+    s_wifi_eye = show_icon;
     lv_label_set_text(show_icon, LV_SYMBOL_EYE_OPEN);
     lv_obj_add_event_cb(show_btn, [](lv_event_t* e) {
         lv_obj_t* btn = (lv_obj_t*)lv_event_get_target(e);
@@ -221,6 +288,10 @@ static lv_obj_t* create(void) {
     s_wifi_status = ui_make_label(wifi_card, "", THEME_MUTED, &lv_font_montserrat_14);
     lv_label_set_long_mode(s_wifi_status, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_wifi_status, LV_PCT(100));
+
+    s_wifi_forget = ui_make_button(wifi_card, "Forget this network", &theme_style_btn_outline,
+                                   wifi_forget_cb, nullptr);
+    lv_obj_set_width(s_wifi_forget, LV_PCT(100));
 
     // Debug option, off at every boot on purpose: the file manager has no
     // password, so the ability to walk away from it is never the default and
@@ -238,6 +309,10 @@ static lv_obj_t* create(void) {
     lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     ui_make_label(row, "Keep serving in the background", THEME_TEXT, &lv_font_montserrat_14);
     lv_obj_t* sw = lv_switch_create(row);
+    // The switch is only 30 px tall and its extended click area ends at this row's
+    // edge, so the row has to be as tall as the target.
+    lv_obj_set_style_pad_ver(row, 14, 0);
+    lv_obj_set_ext_click_area(sw, 14);
     lv_obj_add_event_cb(sw, background_toggle_cb, LV_EVENT_VALUE_CHANGED, nullptr);
 
     lv_obj_t* cap = ui_make_label(
@@ -254,8 +329,24 @@ static lv_obj_t* create(void) {
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_status, LV_PCT(100));
     lv_obj_set_style_text_align(s_status, LV_TEXT_ALIGN_CENTER, 0);
+    // Directly under the button that changes it: at the end of this long body it
+    // sat below the fold, so "Turning on WiFi..." and the address were unseen.
+    lv_obj_move_to_index(s_status, lv_obj_get_index(s_btn) + 1);
+
+    s_update_url = ui_make_label(body, "", THEME_TEXT, &lv_font_montserrat_20);
+    lv_label_set_long_mode(s_update_url, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(s_update_url, LV_PCT(100));
+    lv_obj_set_style_text_align(s_update_url, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_move_to_index(s_update_url, lv_obj_get_index(s_status) + 1);
 
     return s_sh.root;
+}
+
+// The shared keyboard floats over the body, so reserve its height as bottom
+// padding while it is up - otherwise the SSID and password fields sit under it.
+static void kb_visibility_cb(bool) {
+    if (!s_sh.body) return;
+    lv_obj_set_style_pad_bottom(s_sh.body, keyboard_is_visible() ? KEYBOARD_PAD : UI_PAD, 0);
 }
 
 static void on_show(void*) {
@@ -263,7 +354,23 @@ static void on_show(void*) {
     wifi_ap_credentials(ssid, sizeof(ssid), pass, sizeof(pass));
     lv_label_set_text(s_ssid_val, ssid);
     lv_label_set_text(s_pass_val, pass);
+    keyboard_set_visibility_cb(kb_visibility_cb);
     refresh_state();
+    show_wifi_attempt();  // it may have ended, or still be running, since the last visit
+}
+
+static void on_hide(void) {
+    keyboard_hide();  // first, while the callback can still take the padding back
+    keyboard_set_visibility_cb(nullptr);  // then never fire against a torn-down layout
+    // The next person at this screen must not find the last one's network
+    // password in the field, one tap on the eye away from being read.
+    lv_textarea_set_text(s_wifi_pass, "");
+    lv_textarea_set_password_mode(s_wifi_pass, true);
+    if (s_wifi_eye) lv_label_set_text(s_wifi_eye, LV_SYMBOL_EYE_OPEN);
+    // An attempt still in progress finishes by itself, and the next visit shows how.
+    // An outcome already on screen has been seen: it is not repeated next time.
+    if (!s_wifi_poll) wifi_try_clear();
+    stop_wifi_poll();
 }
 
 bool scr_wifi_editor_stop_ap(void) {
@@ -283,5 +390,5 @@ bool scr_wifi_editor_stop_ap(void) {
 const screen_t scr_wifi_editor = {
     .create = create,
     .on_show = on_show,
-    .on_hide = nullptr,
+    .on_hide = on_hide,
 };

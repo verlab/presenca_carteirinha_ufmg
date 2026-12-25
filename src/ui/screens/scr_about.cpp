@@ -16,11 +16,6 @@ LV_IMAGE_DECLARE(logo_gear);
 
 static const char* REPO_URL = "https://github.com/verlab/presenca_carteirinha_ufmg";
 
-// NOTE: all copy here is deliberately ASCII-only. The fonts in this build cover
-// 0x20-0x7F plus a few FontAwesome glyphs, so accented characters ("Hector
-// Azpurua", "Avancados", "Robotica") would render as blanks. Restore the proper
-// accents once the custom fonts are regenerated with the Latin-1 range
-// (0xC0-0xFF) — see docs/software/CUSTOM_FONT_GENERATION.md.
 static const char* DESCRIPTION =
     "Classroom attendance device. Students register presence by tapping their "
     "university RFID card, or by typing their ID in kiosk mode. Attendance is "
@@ -59,7 +54,7 @@ static lv_obj_t* create(void) {
 
     // --- authors ----------------------------------------------------------
     lv_obj_t* who = section(sh.body, "AUTHORS");
-    ui_make_label(who, "Prof. Hector Azpurua", THEME_TEXT, &lv_font_montserrat_20);
+    ui_make_label(who, "Prof. Héctor Azpúrua", THEME_TEXT, &lv_font_montserrat_20);
     ui_make_label(who, "Prof. Paulo Rezeck", THEME_TEXT, &lv_font_montserrat_20);
     ui_make_label(who, "Prof. Douglas G. Macharet", THEME_TEXT, &lv_font_montserrat_20);
     ui_make_label(who, "Aline Molinar", THEME_TEXT, &lv_font_montserrat_20);
@@ -86,7 +81,7 @@ static lv_obj_t* create(void) {
 
     lv_obj_t* orgs = ui_make_label(thanks,
                                    "VeRLab - Laboratory of Computer Vision and Robotics\n"
-                                   "GEAR - Grupo de Estudos Avancados em Robotica",
+                                   "GEAR - Grupo de Estudos Avançados em Robótica",
                                    THEME_MUTED, &lv_font_montserrat_14);
     lv_label_set_long_mode(orgs, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(orgs, LV_PCT(100));

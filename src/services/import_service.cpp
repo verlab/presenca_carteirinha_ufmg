@@ -12,6 +12,7 @@
 #include "services/roster_service.h"
 #include "storage/backup_store.h"
 #include "storage/sd_card.h"
+#include "storage/sd_write.h"
 
 static const char* TAG = "import";
 
@@ -76,6 +77,8 @@ static bool copy_file(const char* src, const char* dst) {
         return false;
     }
     uint8_t chunk[512];
+    const size_t size = in.size();
+    size_t copied = 0;
     bool ok = true;
     for (;;) {
         size_t n = in.readBytes((char*)chunk, sizeof(chunk));
@@ -84,7 +87,10 @@ static bool copy_file(const char* src, const char* dst) {
             ok = false;
             break;
         }
+        copied += n;
     }
+    // A read error ends the loop like an end of file does, so compare lengths.
+    ok = ok && copied == size && sd_write_confirm(out, copied);
     in.close();
     out.close();
     if (!ok) {
@@ -168,9 +174,9 @@ static bool unpack_visitor(const ustar_entry_t* e, void* ctx) {
         snprintf(u->msg, sizeof(u->msg), "cannot write staging file");
         return false;
     }
-    size_t w = e->size ? out.write(e->data, e->size) : 0;
+    const bool wrote = sd_write_all(out, e->data, e->size);
     out.close();
-    if (e->size && w != e->size) {
+    if (!wrote) {
         u->ok = false;
         snprintf(u->msg, sizeof(u->msg), "short write to staging");
         return false;

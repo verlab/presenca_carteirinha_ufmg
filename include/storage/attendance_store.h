@@ -111,8 +111,21 @@ int attendance_checkpoint(long long now_us);
 void attendance_close(void);
 
 // Past session dates for a class, newest first. Returns the count, filling up
-// to `max` entries of `dates` (each buffer holds "YYYY-MM-DD" + NUL).
+// to `max` entries of `dates` (each buffer holds "YYYY-MM-DD" + NUL). When the
+// class has more than `max` sessions, the newest `max` are returned.
 int attendance_list_dates(const char* class_dir, char dates[][12], int max);
+
+// True when a session file exists for class_dir + date (i.e. at least one record
+// was written that day). One directory lookup; no listing.
+bool attendance_session_exists(const char* class_dir, const char* date);
+
+// Read-only absence tally for one past date: for each of the `n` student ids,
+// absences[j] is incremented when ids[j] was NOT present that day (NULL ids are
+// skipped). Folds the file on its own, so it never opens, closes or otherwise
+// disturbs the open session - which is what makes it safe to call mid-class.
+// Returns false on a read error or out of memory, leaving `absences` untouched.
+bool attendance_tally_absences(const char* class_dir, const char* date, const char* const* ids,
+                               int n, int* absences);
 
 // Present count for a specific past date without disturbing the open session
 // (for the history summary). 0 if the file is missing.

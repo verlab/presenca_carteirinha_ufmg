@@ -3,9 +3,9 @@
 // logic (validate, model→files, tar, uid) lives in the unit-tested pure
 // modules imported below.
 
-import { validate, LIMITS, CHECKIN_MODES, checkinMode } from './validate.js';
+import { validate, validateUpdate, LIMITS, CHECKIN_MODES, checkinMode } from './validate.js';
 import {
-  buildFiles, classTeacherEmails, DEFAULT_FACE_VERIFY_SECONDS, DEFAULT_MIN_ATTENDANCE_MIN,
+  buildFiles, buildUpdateFiles, classTeacherEmails, DEFAULT_FACE_VERIFY_SECONDS, DEFAULT_MIN_ATTENDANCE_MIN,
 } from './model.js';
 import { makeTar } from './tarball.js';
 import { decodeCsvBytes, parseDiario, applyDiario } from './diario.js';
@@ -29,9 +29,31 @@ let lastSavedAt = 0;
 let saveTimer = null;
 let saveError = '';
 
+// The choice at the top of the page: 'config' authors a whole config.tar, 'update'
+// only adds students and photos to a class already on the device. Each has its own
+// working data - an update must list what the CSV says, not what an old saved
+// configuration remembers - and only the configuration is saved in the browser.
+let mode = 'config';
+const parked = {};  // the data of the view that is not showing
+
 function emptyModel() {
   return { teachers: [], students: [], classes: [] };
 }
+
+function showMode(next) {
+  // Photos still being read would land in the other view.
+  if (next === mode || photosLoading) return;
+  if (saveTimer) { clearTimeout(saveTimer); writeLocal(); }
+  parked[mode] = { model, lastImport, photoItems, photoNote };
+  mode = next;
+  ({ model, lastImport, photoItems, photoNote } = parked[next]
+    || { model: emptyModel(), lastImport: null, photoItems: [], photoNote: null });
+  // In the address, so a reload or a link opens the same view.
+  history.replaceState(null, '', next === 'update' ? '#update' : location.pathname + location.search);
+  render();
+}
+
+const modeInAddress = () => (location.hash === '#update' ? 'update' : 'config');
 
 // Boot with a CLEAN sheet — never the bundled example. If the browser kept a
 // working copy from a previous visit, restore that instead so a reload (or an
@@ -46,7 +68,9 @@ async function init() {
   } else {
     model = emptyModel();
   }
-  render();
+  window.addEventListener('hashchange', () => showMode(modeInAddress()));
+  if (modeInAddress() !== mode) showMode(modeInAddress());
+  else render();
 }
 
 // Build id in the header. Written once at boot — it never changes — and guarded
@@ -94,6 +118,7 @@ function writeLocal() {
 // Debounced: editing a field fires on every keystroke, and serializing a
 // 600-student model that often would be wasteful.
 function saveLocalSoon() {
+  if (mode !== 'config') return;
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(writeLocal, 400);
 }
@@ -212,7 +237,12 @@ function emptyState(text) {
 function render() {
   saveLocalSoon();  // structural change (rows added/removed, import, load)
   const root = document.getElementById('app');
+  if (mode === 'update') {
+    root.replaceChildren(modeChoice(), importSection(), photosSection(), updateSection());
+    return;
+  }
   root.replaceChildren(
+    modeChoice(),
     actionBar(),
     toolbar(),
     importSection(),
@@ -222,6 +252,22 @@ function render() {
     classesSection(),
     reviewSection(),
   );
+}
+
+function modeChoice() {
+  const option = (key, title, text) => el('button', {
+    'aria-pressed': String(mode === key), disabled: photosLoading,
+    onclick: () => {
+      showMode(key);
+      document.querySelector('.mode-choice [aria-pressed=true]').focus();
+    },
+  }, [el('strong', { text: title }), el('span', { text })]);
+  return el('div', { class: 'mode-choice', role: 'group', 'aria-label': 'What do you want to do?' }, [
+    option('config', 'New device',
+      'Set up teachers, students and classes. Makes the full config.tar.'),
+    option('update', 'Update a class',
+      'Add new students and photos to a class already on the device. Cards and attendance are kept.'),
+  ]);
 }
 
 // Recompute validity and update the live bits in place (status pill, top
@@ -354,6 +400,8 @@ let lastImport = null; // { ok: bool, text: string }
 function importText(text, label) {
   const r = applyDiario(model, parseDiario(text));
   const who = label ? `${label} → ` : '';
+  // "added" would read as added to the device, which only it can tell.
+  if (mode === 'update') return `✓ ${who}${r.code} (turma ${r.turma || '—'}) — ${r.total} students`;
   return `✓ ${who}${r.code} (turma ${r.turma || '—'}) — ${r.addedStudents} added, ${r.updatedStudents} updated`
     + (r.duplicates ? `, ${r.duplicates} dup skipped` : '');
 }
@@ -374,7 +422,7 @@ async function importFiles(fileList) {
       lines.push(`✕ ${f.name}: ${e.message}`);
     }
   }
-  if (!anyError && model.teachers.length !== 1) {
+  if (!anyError && mode === 'config' && model.teachers.length !== 1) {
     lines.push('Remember to assign a teacher to the imported class(es) below.');
   }
   lastImport = { ok: !anyError, text: lines.join('\n') };
@@ -412,9 +460,11 @@ function importSection() {
     : null;
 
   return el('section', {}, [
-    el('h2', {}, ['Import Diário de Classe']),
-    el('p', { class: 'hint', text:
-      'UFMG semicolon CSV. Each file fills the students and one class from its header '
+    el('h2', {}, [mode === 'update' ? '1. Class list (Diário CSV)' : 'Import Diário de Classe']),
+    el('p', { class: 'hint', text: mode === 'update'
+      ? 'The Diário de Classe exported now, with everyone who is enrolled. If the class has several '
+        + 'turmas, choose all of their files.'
+      : 'UFMG semicolon CSV. Each file fills the students and one class from its header '
       + '(keyed SEMESTER-ATIVIDADE); only MATRÍCULA and NOME are read. Accented names and '
       + 'Latin-1 files are handled. Select or drop several at once.' }),
     el('div', { style: 'margin-top:16px' }, [dz]),
@@ -521,6 +571,10 @@ function studentsSection() {
 //   id:     the resolved student id, or '' when unassigned/skipped.
 let photoItems = [];
 let photoNote = null;  // { ok, text } status line from the last import.
+// Reading and re-encoding a class's photos takes seconds. A tar made meanwhile would
+// silently leave them out, so both downloads check this first.
+let photosLoading = false;
+const PHOTOS_LOADING_TEXT = 'Still reading the photos. Try again when they are listed.';
 
 function basename(path) {
   return String(path).split('/').pop();
@@ -566,7 +620,18 @@ async function importPhotoTars(fileList) {
     render();
     return;
   }
+  photosLoading = true;
+  photoNote = { ok: true, text: 'Reading the photos…' };
+  render();
+  try {
+    await readPhotoTars(files);
+  } finally {
+    photosLoading = false;
+    render();
+  }
+}
 
+async function readPhotoTars(files) {
   // filename(basename) → raw bytes, across all selected tars.
   const raw = new Map();
   let tars = 0, badTars = 0, skipped = 0;
@@ -617,7 +682,6 @@ async function importPhotoTars(fileList) {
   if (badTars) parts.push(`${badTars} file(s) not a readable tar`);
   if (skipped) parts.push(`${skipped} non-image entr(y/ies) skipped`);
   photoNote = { ok: badTars === 0, text: parts.join(' · ') };
-  render();
 }
 
 // Photos ready to export (assigned to a real roster id), deduped by id.
@@ -655,10 +719,12 @@ function photosSection() {
     : null;
 
   const kids = [
-    el('h2', {}, ['Student photos (Moodle) ',
+    el('h2', {}, [mode === 'update' ? '2. Photos (Moodle, optional) ' : 'Student photos (Moodle) ',
       photoItems.length ? el('span', { class: 'count', text: `${assigned}/${photoItems.length}` }) : null]),
-    el('p', { class: 'hint', text:
-      'Upload the Moodle photos .tar (100×100 JPEGs named by student). They are matched '
+    el('p', { class: 'hint', text: mode === 'update'
+      ? 'The Moodle photos .tar. Each photo is matched to a student by name. Students without one '
+        + 'here keep the photo the device has.'
+      : 'Upload the Moodle photos .tar (100×100 JPEGs named by student). They are matched '
       + 'to the roster by name, re-keyed to matrícula, re-encoded to baseline JPEG, and '
       + 'bundled into config.tar. Not saved in model JSON — re-import each session.' }),
     el('div', { style: 'margin-top:16px' }, [dz]),
@@ -788,7 +854,104 @@ function classCard(c, i) {
     semesterField(c),
     el('label', { class: 'field roster-field' },
       [`Roster (${c.roster.length}/${LIMITS.MAX_CLASS_ROSTER})`, roster]),
+    updateField(c),
   ]);
+}
+
+// --- class update ---------------------------------------------------------
+// For a class already on the device: one small file with its students and photos,
+// which the device adds without touching cards, attendance or settings
+// (CONFIG_IMPORT.md §8). A config.tar would replace all of that.
+function updateField(c) {
+  const result = el('div', { class: 'update-result', role: 'status' });
+  return el('div', { class: 'update-box' }, [
+    el('div', { class: 'update-row' }, [
+      el('button', { class: 'small', text: 'Prepare update', onclick: () => prepareUpdate(c, result) }),
+      el('span', { class: 'hint', text:
+        'Is this class already on the device? Add its new students and photos without changing '
+        + 'cards, attendance or settings.' }),
+    ]),
+    result,
+  ]);
+}
+
+// The "Update a class" view's last step: a file per class in the CSVs.
+function updateSection() {
+  return el('section', {}, [
+    el('h2', {}, ['3. Download the update']),
+    model.classes.length
+      ? el('div', { class: 'rows' }, model.classes.map(updateCard))
+      : emptyState('Choose the class CSV first.'),
+    modelHasContent(model)
+      ? el('div', { class: 'review-actions' }, [
+          el('button', { class: 'small danger', text: 'Start over', onclick: () => {
+            model = emptyModel(); lastImport = null; photoItems = []; photoNote = null;
+            render();
+          } }),
+        ])
+      : null,
+  ]);
+}
+
+function updateCard(c) {
+  const result = el('div', { class: 'update-result', role: 'status' });
+  const turmas = [...new Set(c.roster.map((r) => r.turma).filter(Boolean))].join(', ');
+  const n = c.roster.length;
+  const photos = updatePhotos(c).length;
+
+  // Names the device would refuse. The CSV is the only editor here, so fix them in place.
+  const badNames = new Set(validateUpdate(model, c)
+    .filter((e) => e.scope === 'student' && e.field === 'name').map((e) => e.index));
+  const fixes = [...badNames].map((i) => fieldInput(
+    `Name of ${model.students[i].id} (at most ${LIMITS.STUDENT_NAME} letters, accented ones count as two)`,
+    model.students[i].name, (v) => { model.students[i].name = v; result.replaceChildren(); }));
+
+  return el('div', { class: 'classcard update-card' }, [
+    el('div', { class: 'classcard-head' }, [
+      el('span', { class: 'classcard-title', text:
+        `${n} student${n === 1 ? '' : 's'}${turmas ? ` (${turmas})` : ''} · ${photos} photo${photos === 1 ? '' : 's'}` }),
+    ]),
+    fieldInput('Class code - must be the same as on the device', c.code,
+      (v) => { c.code = v.trim(); result.replaceChildren(); }, { class: 'mono' }),
+    ...fixes,
+    el('div', { class: 'review-actions' }, [
+      el('button', { class: 'primary', text: 'Download update', onclick: () => prepareUpdate(c, result) }),
+    ]),
+    result,
+  ]);
+}
+
+function updatePhotos(c) {
+  const names = new Set(c.roster.map((e) => `students/photos/${e.id}.jpg`));
+  return exportablePhotos().filter((f) => names.has(f.name));
+}
+
+function prepareUpdate(c, result) {
+  if (photosLoading) {
+    result.replaceChildren(el('p', { class: 'hint', text: PHOTOS_LOADING_TEXT }));
+    return;
+  }
+  const errors = validateUpdate(model, c);
+  if (errors.length) {
+    result.replaceChildren(el('ul', { class: 'errors' }, errors.map((e) =>
+      el('li', {}, [el('span', { class: 'tag', text: e.scope }), el('span', { text: e.message })]))));
+    return;
+  }
+  const photos = updatePhotos(c);
+  const filename = `update-${c.code}.tar`;
+  const tar = makeTar([...buildUpdateFiles(c, model.students), ...photos]);
+  triggerDownload(new Blob([tar], { type: 'application/x-tar' }), filename);
+
+  const n = c.roster.length;
+  result.replaceChildren(
+    el('p', { class: 'update-ok', text:
+      `✓ ${filename}: ${n} student${n === 1 ? '' : 's'}, ${photos.length} photo${photos.length === 1 ? '' : 's'}` }),
+    el('ol', {}, [
+      el('li', { text: 'On the device, open WiFi File Editor and tap Start Access Point.' }),
+      el('li', { text: 'Connect this computer to the WiFi network it shows.' }),
+      el('li', {}, ['Open ', el('code', { text: 'http://192.168.4.1/update' }), ' and choose the file.']),
+    ]),
+  );
 }
 
 // class sessions
@@ -911,6 +1074,13 @@ function reviewSection() {
           el('li', {}, [el('span', { class: 'tag', text: e.scope }), el('span', { text: e.message })])))
       : el('p', { class: 'hint', text: 'Add teachers, students, and classes (or import a Diário) to get started.' });
 
+  // Someone here only to update a class would otherwise chase these for nothing.
+  const updateHint = errors.length && model.classes.length
+    ? el('p', { class: 'hint', text:
+        'Only adding students to a class that is already on the device? You can leave these: '
+        + 'use Prepare update on the class above.' })
+    : null;
+
   const apply = ok
     ? el('div', { class: 'apply-steps' }, [
         el('strong', {}, ['Apply to the SD card']),
@@ -935,6 +1105,7 @@ function reviewSection() {
   return el('section', { id: 'review' }, [
     el('h2', {}, ['Review & export', errors.length ? el('span', { class: 'count', text: String(errors.length) }) : null]),
     body,
+    updateHint,
     el('div', { class: 'review-actions' }, [
       el('button', { class: 'primary', text: 'Download config.tar', onclick: downloadTar, disabled: !ok }),
       el('button', { class: 'small', text: 'Save model JSON', onclick: saveModel }),
@@ -949,6 +1120,7 @@ function hasContent() {
 
 // --- file I/O -------------------------------------------------------------
 function downloadTar() {
+  if (photosLoading) { alert(PHOTOS_LOADING_TEXT); return; }
   const tar = makeTar([...buildFiles(model), ...exportablePhotos()]);
   triggerDownload(new Blob([tar], { type: 'application/x-tar' }), 'config.tar');
 }

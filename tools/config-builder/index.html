@@ -92,6 +92,19 @@
     main { max-width: 1060px; margin: 0 auto; padding: var(--sp-5) var(--sp-4) 72px; }
     .loading { color: var(--muted); }
 
+    /* ---- what to make: a full config, or an update for one class ---- */
+    .mode-choice { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); margin-bottom: var(--sp-4); }
+    .mode-choice button {
+      flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 4px;
+      padding: 14px 16px; border-radius: var(--radius); text-align: left; background: var(--surface);
+    }
+    .mode-choice button strong { font-size: 15px; }
+    .mode-choice button span { font-size: 12.5px; color: var(--muted); }
+    .mode-choice button:hover { background: var(--surface-2); }
+    .mode-choice button[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); }
+    .mode-choice button:disabled { opacity: .6; cursor: wait; }
+    @media (max-width: 460px) { .mode-choice { grid-template-columns: 1fr; } }
+
     /* ---- sticky action bar: live status + primary CTA, always in view ---- */
     .actionbar {
       position: sticky; top: 0; z-index: 30;
@@ -243,6 +256,13 @@
     .class-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
     .class-grid .span-2 { grid-column: 1 / -1; }
     .roster-field { margin-top: var(--sp-3); }
+    .update-box { margin-top: var(--sp-4); padding-top: var(--sp-3); border-top: 1px solid var(--line); }
+    .update-card .field + .field { margin-top: var(--sp-3); }
+    .update-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .update-row button { flex: none; }
+    .update-row .hint { margin: 0; flex: 1 1 18rem; }
+    .update-result ol { margin: 6px 0 0; padding-left: 1.2rem; font-size: 13px; color: var(--muted); }
+    .update-result .update-ok { margin: var(--sp-3) 0 0; color: var(--ok); font-size: 13.5px; }
     .checkin-box { margin-top: var(--sp-3); padding-top: var(--sp-3); border-top: 1px solid var(--line); }
     .checkin-hint { margin: 6px 0 0; }
     .field-note { font-weight: 500; font-size: 11px; color: var(--muted); }

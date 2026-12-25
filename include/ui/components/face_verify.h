@@ -6,14 +6,21 @@
 // face within the window.
 //
 // On a face detected in time it saves a check-in photo under
-// /students/checkins/<id>/<date>_<code>_<NN>.jpg and calls done(true); on
-// timeout it calls done(false). The overlay closes before done() is invoked.
+// /students/checkins/<id>/<date>_<code>_<NN>.jpg. However it ends, the overlay
+// closes and then done() is called with the outcome.
 //
 // Requires the camera warmed (face_detection_start) — the caller checks
 // face_detection_running() first and shows its own alert otherwise. One verify
 // at a time. LVGL thread only.
 
-typedef void (*face_verify_done_cb)(bool verified);
+typedef enum {
+    FACE_VERIFY_OK = 0,
+    FACE_VERIFY_NO_FACE,    // the countdown ran out
+    FACE_VERIFY_CANCELLED,  // someone pressed Cancel
+    FACE_VERIFY_ERROR,      // it could not start: out of memory
+} face_verify_result_t;
+
+typedef void (*face_verify_done_cb)(face_verify_result_t result);
 
 void face_verify_open(const char* student_id, const char* student_name, const char* date,
                       const char* class_code, int timeout_s, face_verify_done_cb done);

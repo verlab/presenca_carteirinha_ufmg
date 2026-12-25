@@ -20,7 +20,7 @@ the importer. Schemas, limits and validation rules live in
 ```
 
 `<CODE>` is the class code and doubles as the folder name, so it must be a safe
-path segment.
+path segment ([CONFIG_IMPORT.md](CONFIG_IMPORT.md) §3.3 has the allowed characters).
 
 **Card ids and passwords are not readable on the card.** They are authored in the
 clear, then converted on the first load into keyed fingerprints (`v1:<hex>`) and
@@ -48,6 +48,7 @@ re-enrol the cards, and re-import `config.tar` for the professors.
 /backup/previous/                             pre-import snapshot of the authored files
 /settings.json                                device brightness and beep volume (Admin)
 /battery.csv                                  drain log, debug builds only
+/update.tar                                   class update being applied; deleted after
 ```
 
 An import **preserves** all of these — it overwrites only the authored files

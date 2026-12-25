@@ -565,6 +565,47 @@ static void test_changed_passwords_are_never_written_in_the_clear(void) {
     TEST_ASSERT_FALSE(auth_lookup_password("111111", nullptr));
 }
 
+// Two professors known only by their passwords. Neither has an email or a card to
+// tell the accounts apart by, so changing "mine" could change the other one's.
+static void test_accounts_without_an_identity_are_not_edited(void) {
+    mocksd_reset();
+    mocksd_add_file("/config.json",
+                    "{ \"teachers\": [\n"
+                    "  { \"name\": \"Prof A\", \"password\": \"111111\" },\n"
+                    "  { \"name\": \"Prof B\", \"password\": \"222222\" }\n"
+                    "] }");
+    config_service_start();
+    TEST_ASSERT_EQUAL(CONFIG_OK, config_get_status());
+    TEST_ASSERT_TRUE(config_teacher_has_password("", ""));
+
+    config_result_t r = config_set_password("", "", "333333");
+    TEST_ASSERT_FALSE(r.ok);
+    TEST_ASSERT_NOT_NULL(strstr(r.message, "Several accounts"));
+    r = config_set_rfid("", "", "AA:BB:CC:DD");
+    TEST_ASSERT_FALSE(r.ok);
+    TEST_ASSERT_NOT_NULL(strstr(r.message, "Several accounts"));
+
+    // Nobody's password moved.
+    teacher_t who = {};
+    TEST_ASSERT_TRUE(auth_lookup_password("111111", &who));
+    TEST_ASSERT_EQUAL_STRING("Prof A", who.name);
+    TEST_ASSERT_TRUE(auth_lookup_password("222222", &who));
+    TEST_ASSERT_EQUAL_STRING("Prof B", who.name);
+    TEST_ASSERT_FALSE(auth_lookup_password("333333", nullptr));
+}
+
+// The only professor on the device may be one of those: then there is no doubt.
+static void test_single_account_without_an_identity_can_be_edited(void) {
+    mocksd_reset();
+    mocksd_add_file("/config.json",
+                    "{ \"teachers\": [ { \"name\": \"Prof A\", \"password\": \"111111\" } ] }");
+    config_service_start();
+    TEST_ASSERT_EQUAL(CONFIG_OK, config_get_status());
+    TEST_ASSERT_TRUE(config_set_password("", "", "333333").ok);
+    TEST_ASSERT_TRUE(auth_lookup_password("333333", nullptr));
+    TEST_ASSERT_FALSE(auth_lookup_password("111111", nullptr));
+}
+
 int main(int, char**) {
     // Park the services' background retry loops far beyond the test run.
     mock_freertos_set_delay_scale(1000);
@@ -605,5 +646,7 @@ int main(int, char**) {
     RUN_TEST(test_failed_conversion_is_reported_not_silent);
     RUN_TEST(test_device_set_passwords_are_never_written_in_the_clear);
     RUN_TEST(test_changed_passwords_are_never_written_in_the_clear);
+    RUN_TEST(test_accounts_without_an_identity_are_not_edited);
+    RUN_TEST(test_single_account_without_an_identity_can_be_edited);
     return UNITY_END();
 }

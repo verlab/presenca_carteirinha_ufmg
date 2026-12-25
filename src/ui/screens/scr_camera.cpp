@@ -178,6 +178,9 @@ static void on_hide(void) {
         s_timer = nullptr;
     }
     close_saved_modal(nullptr);
+    // Pause the sensor and the detection task: left running after this screen,
+    // they kept drawing power and a core until the next reboot.
+    face_detection_stop();
 }
 
 const screen_t scr_camera = {

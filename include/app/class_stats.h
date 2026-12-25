@@ -22,7 +22,4 @@ constexpr int CLASS_STATS_MAX_TURMAS = 16;
 // hide the line entirely for a class that does not use them. `out` is always
 // NUL-terminated (empty when there is nothing to report), and the text is
 // truncated rather than overrun if `cap` is too small.
-//
-// ASCII only by design — the device fonts cover 0x20-0x7F (see
-// docs/software/BACKLOG.md).
 bool class_turma_breakdown(const class_rec_t* cls, char* out, size_t cap);

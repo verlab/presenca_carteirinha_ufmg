@@ -49,8 +49,8 @@ void export_path_for(const class_rec_t* cls, char* out, size_t cap);
 bool export_exists(const class_rec_t* cls);
 
 // Writes MATRICULA,FREQ for every enrolled student to /csv_export/<code>.csv,
-// creating the folder and overwriting any existing file. Restores any open
-// attendance session afterward. Returns {ok,path,size_bytes,message}.
+// creating the folder and overwriting any existing file. Does not disturb any
+// open attendance session. Returns {ok,path,size_bytes,message}.
 //
 // `cb` (optional) reports one item per session date folded — the loop that makes
 // this slow, since every date is a whole-file read. A class with a full year of
@@ -58,5 +58,9 @@ bool export_exists(const class_rec_t* cls);
 export_result_t export_write_csv(const class_rec_t* cls, progress_cb_t cb, void* ctx);
 
 // Fills freq[] with how many recorded session days each student enrolled in
-// class (cls) was absent.
-bool export_compute_freq(const class_rec_t* cls, int* freq);
+// class (cls) was absent. `skip_date` (optional, "YYYY-MM-DD") leaves one date
+// out of the count - the kiosk passes the open session's date, so a student who
+// is checking in right now is not shown an absence for today. Read-only: the
+// open session is not touched. Returns false when any session file could not be
+// read, and freq[] is then not to be used.
+bool export_compute_freq(const class_rec_t* cls, int* freq, const char* skip_date);

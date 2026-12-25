@@ -20,3 +20,7 @@ void scr_class_request_session_view(void);
 // and returns into it rather than dropping the professor back on the class hub.
 // LVGL thread; call just before scr_mgr_show.
 void scr_class_request_enroll_view(void);
+
+// True while this screen is up and showing the roll call of an open session - the
+// one staff view that is meant to sit untouched for a whole class (ui/sign_out).
+bool scr_class_showing_roll_call(void);

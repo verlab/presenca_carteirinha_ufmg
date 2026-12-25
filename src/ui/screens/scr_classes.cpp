@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #include "app/session.h"
+#include "app/text.h"
 #include "services/roster_service.h"
 #include "ui/components/shell.h"
 #include "ui/screen_manager.h"
@@ -60,7 +61,8 @@ static void add_class_card(lv_obj_t* body, const class_rec_t* cls) {
     lv_obj_set_style_bg_color(icon, lv_color_hex(cls->color), 0);
     lv_obj_set_style_bg_opa(icon, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(icon, 10, 0);
-    char initial[2] = {cls->name[0], '\0'};
+    char initial[TEXT_LETTER_CAP];
+    text_first_letter(initial, cls->name);
     lv_obj_center(ui_make_label(icon, initial, THEME_ON_PRIMARY, &lv_font_montserrat_20));
 
     lv_obj_t* col = lv_obj_create(row);

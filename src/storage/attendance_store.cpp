@@ -9,6 +9,7 @@
 
 #include "app/roster.h"
 #include "esp32-hal-log.h"
+#include "storage/sd_write.h"
 
 static const char* TAG = "attend";
 
@@ -25,6 +26,10 @@ static constexpr long long MINUTE_US = 60000000LL;
 static char s_dir[24] = "";
 static char s_date[12] = "";
 static bool s_open = false;
+// The open session's file ends in the middle of a line: a write that failed or
+// was cut by a power loss. The next record starts with a newline, or it would be
+// glued to the fragment and both would be unreadable.
+static bool s_torn = false;
 
 // Present students in the open session, with their measured minutes (0 when
 // unknown — single-tap check-ins). Parallel arrays kept in sync.
@@ -141,10 +146,21 @@ static void cache_put(const char* dir, const char* date, int count) {
         cache_flush();
         snprintf(s_cache_dir, sizeof(s_cache_dir), "%s", dir);
     }
-    if (s_cache_n >= CACHE_MAX) return;  // the screens never ask for more
-    snprintf(s_cache_date[s_cache_n], 12, "%s", date);
-    s_cache_count[s_cache_n] = count;
-    s_cache_n++;
+    int at = s_cache_n;
+    if (at < CACHE_MAX) {
+        s_cache_n++;
+    } else {
+        // Full: the oldest date makes room, since the screens show the newest.
+        // Without this a class with more sessions than the cache holds re-read
+        // every new one on each build.
+        at = 0;
+        for (int i = 1; i < s_cache_n; i++) {
+            if (strcmp(s_cache_date[i], s_cache_date[at]) < 0) at = i;
+        }
+        if (strcmp(date, s_cache_date[at]) < 0) return;
+    }
+    snprintf(s_cache_date[at], 12, "%s", date);
+    s_cache_count[at] = count;
 }
 
 // One date changed on disk; the next read re-folds it.
@@ -194,6 +210,10 @@ static bool fold_file(const char* path, char set[][ID_LEN], int* count) {
     size_t n = f.readBytes(buf, sz);
     buf[n] = '\0';
     f.close();
+    if (n != sz) {  // a read error part-way: half a day's records is not the day
+        free(buf);
+        return false;
+    }
 
     // One document reused across every line: deserializeJson() clears it, and
     // hoisting it out keeps the allocator's blocks instead of building and
@@ -231,6 +251,7 @@ static bool fold_open(const char* path, long long now_us) {
     size_t n = f.readBytes(buf, sz);
     buf[n] = '\0';
     f.close();
+    s_torn = n > 0 && buf[n - 1] != '\n';
 
     JsonDocument doc;  // reused per line; see fold_file
     char* save = nullptr;
@@ -252,7 +273,7 @@ static bool fold_open(const char* path, long long now_us) {
         }
     }
     free(buf);
-    return true;
+    return n == sz;  // short = read error: what was read stands, but say so
 }
 
 // Formats one JSONL record, optionally with the "min" field. `tapin` marks an
@@ -290,19 +311,23 @@ static bool append_record(const char* id, bool present, int minutes, bool with_m
                           bool tapin = false) {
     File f = open_for_append();
     if (!f) return false;
-    char line[96];
-    int len = format_record(line, sizeof(line), id, present, minutes, with_min, tapin);
-    size_t w = f.write((const uint8_t*)line, len);
+    char line[97];
+    line[0] = '\n';  // skipped unless there is a fragment to end
+    int len = format_record(line + 1, sizeof(line) - 1, id, present, minutes, with_min, tapin);
+    const char* from = s_torn ? line : line + 1;
+    const bool ok = sd_write_all(f, (const uint8_t*)from, (size_t)len + (s_torn ? 1 : 0));
     f.close();
+    s_torn = !ok;
     // The day's fold just changed; drop any memoised count for it.
     cache_drop(s_dir, s_date);
-    return w == (size_t)len;
+    return ok;
 }
 
 // --- session ----------------------------------------------------------------
 
 bool attendance_open(const char* class_dir, const char* date, long long now_us) {
     attendance_close();
+    s_torn = false;
     snprintf(s_dir, sizeof(s_dir), "%s", class_dir);
     snprintf(s_date, sizeof(s_date), "%s", date);
     s_open = true;
@@ -421,22 +446,36 @@ int attendance_checkpoint(long long now_us) {
     // lecture hall mid-wait would turn per-record appends into a visible stall.
     // The file is opened lazily so a tick where nobody advanced writes nothing.
     File f;
+    size_t size = 0;
+    bool ok = true;
     int wrote = 0;
-    for (int i = 0; i < s_tapin_count; i++) {
+    for (int i = 0; i < s_tapin_count && ok; i++) {
         int minutes = (int)(tapin_elapsed(i, now_us) / MINUTE_US);
         if (minutes <= s_tapin_ckpt[i]) continue;  // no whole-minute progress
         if (!f) {
             f = open_for_append();
             if (!f) return 0;
+            size = f.size();
+            if (s_torn) size += f.write((uint8_t)'\n');
         }
         char line[96];
         int len = format_record(line, sizeof(line), s_tapin_id[i], false, minutes, false, true);
-        if (f.write((const uint8_t*)line, len) != (size_t)len) continue;
-        s_tapin_ckpt[i] = minutes;
+        ok = f.write((const uint8_t*)line, len) == (size_t)len;
+        size += (size_t)len;
         wrote++;
     }
-    if (f) f.close();
-    if (wrote > 0) cache_drop(s_dir, s_date);
+    if (!f) return 0;
+    ok = ok && sd_write_confirm(f, size);  // once for the batch
+    f.close();
+    s_torn = !ok;
+    cache_drop(s_dir, s_date);
+    // Not on the card: the marks stay where they were and the next tick writes
+    // the batch again. What did land is harmless, the last record of an id wins.
+    if (!ok) return 0;
+    for (int i = 0; i < s_tapin_count; i++) {
+        int minutes = (int)(tapin_elapsed(i, now_us) / MINUTE_US);
+        if (minutes > s_tapin_ckpt[i]) s_tapin_ckpt[i] = minutes;
+    }
     return wrote;
 }
 
@@ -457,31 +496,67 @@ int attendance_list_dates(const char* class_dir, char dates[][12], int max) {
         return 0;
     }
 
+    // Keep the NEWEST `max` dates, held sorted newest-first as they arrive
+    // ("YYYY-MM-DD" sorts lexically == chronologically). The directory comes back
+    // in the card's own order - on FAT usually oldest first - so stopping at the
+    // first `max` entries would return the oldest sessions and hide every new one.
     int n = 0;
     File e;
-    while (n < max && (e = d.openNextFile())) {
+    while (max > 0 && (e = d.openNextFile())) {
         const char* name = e.name();  // basename on this core (see photo_store)
         size_t len = strlen(name);
         if (len == 16 && strcmp(name + 10, ".jsonl") == 0) {
-            snprintf(dates[n], 12, "%.10s", name);
-            n++;
+            char key[12];
+            snprintf(key, sizeof(key), "%.10s", name);
+            int j;
+            if (n < max) {
+                j = n++;
+            } else if (strcmp(key, dates[n - 1]) > 0) {
+                j = n - 1;  // newer than the oldest kept: it takes that slot
+            } else {
+                j = -1;
+            }
+            if (j >= 0) {
+                while (j > 0 && strcmp(dates[j - 1], key) < 0) {
+                    snprintf(dates[j], 12, "%s", dates[j - 1]);
+                    j--;
+                }
+                snprintf(dates[j], 12, "%s", key);
+            }
         }
         e.close();
     }
     d.close();
-
-    // Newest first; "YYYY-MM-DD" sorts lexically == chronologically.
-    for (int i = 1; i < n; i++) {
-        char key[12];
-        snprintf(key, sizeof(key), "%s", dates[i]);
-        int j = i;
-        while (j > 0 && strcmp(dates[j - 1], key) < 0) {
-            snprintf(dates[j], 12, "%s", dates[j - 1]);
-            j--;
-        }
-        snprintf(dates[j], 12, "%s", key);
-    }
     return n;
+}
+
+bool attendance_session_exists(const char* class_dir, const char* date) {
+    if (!class_dir || !date) return false;
+    char path[80];
+    att_path(class_dir, date, path, sizeof(path));
+    return SD_MMC.exists(path);
+}
+
+bool attendance_tally_absences(const char* class_dir, const char* date, const char* const* ids,
+                               int n, int* absences) {
+    if (!class_dir || !date || !ids || !absences) return false;
+    // Heap, not the stack: see attendance_present_for.
+    char (*tmp)[ID_LEN] = (char(*)[ID_LEN])malloc(sizeof(char[MAX_PRESENT][ID_LEN]));
+    if (!tmp) return false;
+    int count = 0;
+    char path[80];
+    att_path(class_dir, date, path, sizeof(path));
+    bool ok = fold_file(path, tmp, &count);
+    if (ok) {
+        for (int j = 0; j < n; j++) {
+            if (!ids[j]) continue;
+            bool present = false;
+            for (int i = 0; i < count && !present; i++) present = strcmp(tmp[i], ids[j]) == 0;
+            if (!present) absences[j]++;
+        }
+    }
+    free(tmp);
+    return ok;
 }
 
 int attendance_present_for(const char* class_dir, const char* date) {
@@ -489,7 +564,7 @@ int attendance_present_for(const char* class_dir, const char* date) {
     if (cache_get(class_dir, date, &cached)) return cached;
 
     // Heap, not a static: 2 KB of the internal pool (the scarce one — see
-    // BACKLOG.md) held permanently for a fold that is memoised anyway, so on the
+    // ARCHITECTURE.md) held permanently for a fold that is memoised anyway, so on the
     // common path it is not even reached. Too small to force PSRAM, but it is
     // transient either way — and off the stack, which is the point.
     char (*tmp)[ID_LEN] = (char(*)[ID_LEN])malloc(sizeof(char[MAX_PRESENT][ID_LEN]));
@@ -514,7 +589,7 @@ int attendance_clear(const char* class_dir, int* out_failed, progress_cb_t cb, v
     // List the dates first, then delete — removing files while iterating the
     // directory would be unsafe. Heap, not a static: this is a debug-only wipe,
     // and 6 KB is the single largest reclaimable block in the internal pool that
-    // BACKLOG.md calls constrained. Over 4 KB, so it lands in PSRAM.
+    // ARCHITECTURE.md calls constrained. Over 4 KB, so it lands in PSRAM.
     static constexpr int MAX_CLEAR_DATES = 512;
     char (*dates)[12] = (char(*)[12])malloc(sizeof(char[MAX_CLEAR_DATES][12]));
     if (!dates) {

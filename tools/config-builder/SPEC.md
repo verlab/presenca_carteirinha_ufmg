@@ -97,6 +97,12 @@ file that touches the DOM.
    list or a green "ready"; **Download config.tar** button (disabled while
    invalid). Also offer **Download/Load model JSON** so work can be saved and
    resumed (persist the authoring model, not just the tar).
+5. **New device / Update a class** — the choice at the top. "Update a class" shows only
+   the CSV, the photos and a download of `update-<CODE>.tar`, a class update
+   (`docs/software/CONFIG_IMPORT.md` §8). It has its own model, never saved, so a stale
+   configuration in the browser cannot leak into an update. **Prepare update** on a class
+   card makes the same file from the configuration. Both are checked by `validateUpdate()`
+   alone: no professor is needed.
 
 ## 6. Validation (from contract §3 — implement in `validate.js`)
 
@@ -164,6 +170,8 @@ Download via `Blob([tar], {type:'application/x-tar'})` + an `<a download>`.
 - `validate.test.js` — the fixture passes; each rule fails on a targeted bad
   model (dup id, dup password, non-numeric password, roster id not in students,
   over-cap counts, over-length strings, non-hex color).
+- `update.test.js` — a class update from the sample Diário: contents, nothing leaked
+  (cards, professors), and each thing the device refuses.
 - `tarball.test.js` — structural assertions above; round-trip a small file set
   and re-parse the size/name back out.
 

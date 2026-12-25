@@ -114,10 +114,11 @@ Rules (mirror `config_service.cpp`):
 ```
 Rules (mirror `roster_service.cpp`):
 - `id` — the **stable key** (university id / *matricula*), ≤ 19 chars, non-empty,
-  **unique** across the file (`duplicate id`). May contain dashes.
+  **unique** across the file (`duplicate id`). Printable ASCII only, without
+  `" \ / : * ? < > |` or a comma: the device uses it unescaped as a folder name, in
+  the attendance and CSV files. Dashes, dots and spaces are fine.
 - `name` — ≤ 47 chars, non-empty. May contain Portuguese accented characters
-  (stored UTF-8). *Device note: the LVGL fonts must include the glyphs to render
-  them — see [CUSTOM_FONT_GENERATION.md](CUSTOM_FONT_GENERATION.md).*
+  (stored UTF-8, each accented letter counting as two).
 - `rfid_uid` — `null` (unbound; the common authored state — cards are bound on
   the device at first tap) or a string ≤ 23 chars. If a string, its **normalized**
   form must be unique across students **and** must not equal any teacher's
@@ -190,7 +191,8 @@ Rules (mirror `roster_service.cpp`):
   becomes a single entry, so cards written before multi-professor support keep
   working. The config-builder always emits the array form.
 - `code` **unique** across classes, and the **folder name must equal `code`**
-  (the device uses the folder as the class `dir`). When authored from a *Diário*
+  (the device uses the folder as the class `dir`). The characters allowed in a
+  student `id` (§3.2) apply here too. When authored from a *Diário*
   import the builder derives it as `<SEMESTER>-<ATIVIDADE>` (the header's
   `PERIODO`+`ATIVIDADE`, e.g. `2026_2-DCC219`). The semester's `/` is not a legal
   folder char, so it is replaced with `_` (`2026/2` → `2026_2`). Every *turma* of
@@ -363,7 +365,76 @@ after a firmware upgrade.
   the change in this file's changelog below.
 - The tar itself is unversioned; the file schemas version themselves.
 
+## 8. Class update (`update.tar`)
+
+A config import (§1-§6) sets a device up. Enrolment changes come later, when the
+cards are bound and there is attendance on the card - and a `config.tar` would then
+replace `students.json`, dropping every binding. A **class update** is the other
+kind of archive: it only **adds** to one class that is already on the device.
+
+Same tar rules as §4 (ustar, uncompressed, <= 16 MB), with its own whitelist:
+
+```
+update.json
+students/photos/<id>.jpg           (optional; only for students listed in update.json)
+```
+
+```jsonc
+{
+  "version": 1,                       // a higher one is refused: "needs a newer firmware"
+  "class": "2026_2-DCC219",           // the class code; must exist on the device
+  "students": [                       // 1..250 (ROSTER_MAX_CLASS_STUDENTS)
+    { "id": "2025115525", "name": "ANA SILVA", "turma": "TE1" }   // turma optional
+  ]
+}
+```
+
+`id`, `name` and `turma` follow §3.2 and §3.3, with the lengths counted in UTF-8 bytes
+(an accented letter is two) and refused rather than cut; an `id` appears once. It carries
+no cards, professors or settings, on purpose.
+
+What it does to a student in the list
+([`src/services/class_update.cpp`](../../src/services/class_update.cpp),
+`roster_class_merge()`):
+
+| On the device | Effect |
+|---|---|
+| not there | added to `students.json` with no card, and to the class |
+| there, not in this class | added to the class |
+| in the class, another `turma` | the tag is changed; without a `turma` it is kept |
+| in the class | nothing: the device's own spelling of the name stays |
+
+A listed photo replaces the one on the card. One that is not a JPEG, is over 64 KB or
+belongs to nobody in the list is skipped and counted.
+
+**Nobody is ever removed.** Students in the class who are not in the update are
+reported by name, so the professor can decide; if the update has turmas, only those of
+the same turmas (or with none) count, since one turma's *Diário* says nothing about the
+others.
+
+Order: check everything (a single bad row refuses the whole update) -> back up as in §5
+step 3 -> `students.json` -> `class.json` -> photos, each file replaced atomically.
+Repeating an update changes nothing, so one that stopped half way is simply sent again.
+It runs with a session open: students are appended, never reloaded.
+
+**Transport.** With the access point on, the device serves an upload page at
+`http://<device>/update` (the address is on the WiFi screen). `POST /api/update` puts
+the archive at `/update.tar` and answers 202; the LVGL thread applies it and deletes it,
+whatever the outcome, and the page follows `GET /api/update/status`. It is applied
+without a confirmation on the device. That is not the unauthenticated "replace my
+config" endpoint §6 warns about: it cannot touch a credential or remove anything, and it
+is reachable only inside the AP's per-boot password.
+
 ### Changelog
+- **2026-12-24** - **class update (`update.tar`, §8)**: adds a class's missing students
+  and photos to a device in use, keeping cards, attendance and settings. New archive
+  kind, upload page on the device, and an **Update a class** view in the
+  config-builder. `config.tar` is unchanged.
+- **2026-12-24** - **student ids and class folder names are restricted to plain
+  ASCII without commas** (§3.2, §3.3), on top of the characters FAT and JSON already
+  ruled out. A comma split the student's row in the CSV export. An unloadable class folder is skipped with a reason, as before; an
+  offending student id rejects `students.json`. The config-builder enforces the same
+  rule.
 - **2026-07-30** — **the config-builder now authors the per-class attendance
   settings** (§3.3). It emits all four fields on every class: check-in mode as a
   three-way choice (single tap / double tap / photo check-in) mapping to

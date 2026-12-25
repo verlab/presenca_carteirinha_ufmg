@@ -157,6 +157,25 @@ export function buildFiles(model) {
   return files;
 }
 
+// The files of a class update (CONFIG_IMPORT.md §8), which adds this class's students
+// to a device that already has the class. Deliberately without cards, professors or
+// settings: whatever the device has of those stays. Photos are added by the caller.
+export function buildUpdateFiles(cls, students) {
+  const names = new Map((students || []).map((s) => [s.id, s.name ?? '']));
+  return [{
+    name: 'update.json',
+    data: json({
+      version: 1,
+      class: cls.code ?? '',
+      students: (cls.roster || []).map((r) => {
+        const { id, turma } = typeof r === 'string' ? { id: r, turma: '' } : r;
+        const row = { id: id ?? '', name: names.get(id) ?? '' };
+        return turma ? { ...row, turma } : row;
+      }),
+    }),
+  }];
+}
+
 function json(obj) {
   return JSON.stringify(obj, null, 2) + '\n';
 }

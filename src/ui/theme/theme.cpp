@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 
+#include "app/text.h"
 #include "audio/beeper.h"
 
 lv_style_t theme_style_card;
@@ -169,18 +170,25 @@ void ui_label_fit(lv_obj_t* label) {
 }
 
 bool ui_text_contains(const char* hay, const char* needle) {
-    if (!needle || !needle[0]) return true;
-    if (!hay) return false;
-    for (const char* h = hay; *h; h++) {
-        const char* a = h;
-        const char* b = needle;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            a++;
-            b++;
-        }
-        if (!*b) return true;
+    return text_contains(hay, needle);
+}
+
+bool ui_id_contains(const char* id, const char* needle) {
+    if (ui_text_contains(id, needle)) return true;
+    if (!id || !needle) return false;
+    // Same test with the separators dropped from both sides, so "20230142"
+    // finds "2023-0142" - the numeric keypad has no dash to type.
+    char a[32], b[32];
+    size_t na = 0, nb = 0;
+    for (const char* p = id; *p && na + 1 < sizeof(a); p++) {
+        if (isalnum((unsigned char)*p)) a[na++] = *p;
     }
-    return false;
+    for (const char* p = needle; *p && nb + 1 < sizeof(b); p++) {
+        if (isalnum((unsigned char)*p)) b[nb++] = *p;
+    }
+    a[na] = '\0';
+    b[nb] = '\0';
+    return nb > 0 && ui_text_contains(a, b);
 }
 
 lv_obj_t* ui_make_button(lv_obj_t* parent, const char* text, lv_style_t* style,

@@ -3,11 +3,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #include "app/auth.h"
 #include "app/class_stats.h"
 #include "app/credential.h"
+#include "app/text.h"
 #include "services/device_secret.h"
 #include "audio/beeper.h"
 #include "esp32-hal-log.h"
@@ -15,6 +15,7 @@
 #include "services/roster_service.h"
 #include "storage/attendance_store.h"
 #include "ui/components/keyboard.h"
+#include "ui/components/modal.h"
 #include "ui/components/shell.h"
 #include "ui/components/student_photo.h"
 #include "ui/components/toast.h"
@@ -102,6 +103,15 @@ typedef struct {
 } roll_chip_t;
 static roll_chip_t s_chips[ROLL_MAX_ROWS];
 static int s_chip_count = 0;
+// The list is drawn a page at a time: the object budget caps the chips, and
+// without paging a class of 40 only ever showed its first ten names.
+static int s_roll_page = 0;
+
+// One confirm modal at a time (un-mark a presence / replace the open session).
+static lv_obj_t* s_confirm = nullptr;
+static int s_confirm_idx = -1;       // un-mark: registry index
+static char s_confirm_date[12] = "";  // switch: the date to open
+static lv_obj_t* s_open_btn = nullptr;  // date picker's "Open session"
 
 // Transient "presence registered" feedback overlay (photo + name + status),
 // shown on each session card tap and auto-dismissed.
@@ -127,6 +137,7 @@ static void build_hub(void);
 static void go_view(view_id_t v);
 static void kiosk_cb(lv_event_t*);
 static void enroll_btn_cb(lv_event_t*);
+static bool session_open_here(void);
 
 // Back steps up the view stack: enroll -> session, session/history -> hub, and
 // from the hub out to the classes list.
@@ -353,8 +364,16 @@ static void on_session_card(const char* uid_hex) {
     ui_set_card_capture(on_session_card);  // the capture is one-shot; re-arm it
 }
 
-static void roll_toggle_cb(lv_event_t* e) {
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+static void close_confirm(void) {
+    if (!s_confirm) return;
+    lv_obj_delete(s_confirm);
+    s_confirm = nullptr;
+}
+
+static void confirm_cancel_cb(lv_event_t*) { close_confirm(); }
+
+// Flips one student's presence from the roll call.
+static void apply_roll_toggle(int idx) {
     const student_t* st = roster_student_at(idx);
     if (!st) return;
     bool present = !attendance_is_present(st->id);
@@ -366,6 +385,9 @@ static void roll_toggle_cb(lv_event_t* e) {
     // rule the card path on this screen follows.
     if (!ok) {
         beeper_error();
+        // The chip still changes (RAM is updated either way), and the beep can
+        // be muted in the settings - so say it on screen too.
+        ui_toast_show("NOT saved - check the SD card", false);
     } else if (present) {
         beeper_beep();
     } else {
@@ -374,19 +396,61 @@ static void roll_toggle_cb(lv_event_t* e) {
     refresh_roll_chip(idx);
 }
 
-static void roll_search_changed_cb(lv_event_t*) { update_roll_call(); }
+static void unmark_ok_cb(lv_event_t*) {
+    int idx = s_confirm_idx;
+    close_confirm();
+    apply_roll_toggle(idx);
+}
+
+static void roll_toggle_cb(lv_event_t* e) {
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    const student_t* st = roster_student_at(idx);
+    if (!st) return;
+    if (!attendance_is_present(st->id)) {
+        apply_roll_toggle(idx);
+        return;
+    }
+    // Taking a presence away is asked first: the chips are a scrolling list, a
+    // stray touch lands on one easily, and in timed mode it also discards the
+    // minutes the student has accumulated.
+    if (s_confirm) return;
+    s_confirm_idx = idx;
+    lv_obj_t* card = nullptr;
+    s_confirm = ui_modal_create(s_sh.root, UI_MODAL_CENTER, &card);
+    ui_modal_title(card, "Remove presence?", THEME_DANGER);
+    char body[112];
+    snprintf(body, sizeof(body), "%s will be marked absent in this session.", st->name);
+    ui_modal_body(card, body);
+    ui_modal_actions(card, "Remove", &theme_style_btn_danger, unmark_ok_cb, confirm_cancel_cb);
+}
+
+static void roll_search_changed_cb(lv_event_t*) {
+    s_roll_page = 0;  // a new search starts at its first page
+    update_roll_call();
+}
+
+static void roll_page_cb(lv_event_t* e) {
+    s_roll_page += (int)(intptr_t)lv_event_get_user_data(e);
+    update_roll_call();
+    if (!s_roll_list || !s_roll_scroll) return;
+    // To the top of the chips. Not lv_obj_scroll_to_view(): that does nothing for
+    // an object taller than the viewport, which a full page always is, so "Next"
+    // left the view at the pager and the new page had to be scrolled up to.
+    lv_obj_update_layout(s_roll_scroll);
+    lv_obj_scroll_to_y(s_roll_scroll, lv_obj_get_y(s_roll_list), LV_ANIM_OFF);
+}
 
 static void close_session_cb(lv_event_t*) {
     attendance_close();
     rebuild_content();  // back to the picker
 }
 
-// Orders two registry indices alphabetically by student name (case-insensitive)
-// for the roll-call list.
+// Orders two registry indices alphabetically by student name for the roll-call
+// list.
 static int roster_name_cmp(const void* a, const void* b) {
     const student_t* sa = roster_student_at(*(const int*)a);
     const student_t* sb = roster_student_at(*(const int*)b);
-    return strcasecmp(sa ? sa->name : "", sb ? sb->name : "");
+    return text_compare(sa ? sa->name : "", sb ? sb->name : "");
 }
 
 static void build_session_open(void) {
@@ -423,7 +487,7 @@ static void build_session_open(void) {
     // Kept: update_roll_summary() retargets these two on every tap instead of
     // rebuilding the card they sit in. Pinned, so the count stays readable
     // however far down the list you have scrolled.
-    s_roll_count = ui_make_label(head, count_txt, THEME_SUCCESS, &lv_font_montserrat_14);
+    s_roll_count = ui_make_label(head, count_txt, THEME_SUCCESS_TEXT, &lv_font_montserrat_14);
 
     s_roll_bar = lv_bar_create(summary);
     lv_obj_t* bar = s_roll_bar;
@@ -440,7 +504,7 @@ static void build_session_open(void) {
         lv_obj_t* search = ui_make_card(s_content);
         lv_obj_set_flex_flow(search, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(search, 8, 0);
-        s_roll_search_ta = keyboard_make_textarea(search, "Search by ID", 47,
+        s_roll_search_ta = keyboard_make_textarea(search, "Search by ID number", 47,
                                                   LV_KEYBOARD_MODE_NUMBER);
         lv_obj_add_event_cb(s_roll_search_ta, roll_search_changed_cb, LV_EVENT_VALUE_CHANGED,
                             nullptr);
@@ -537,6 +601,7 @@ static void build_session_open(void) {
     lv_obj_set_style_pad_row(s_roll_list, 10, 0);             // matches the scroller's row gap
     lv_obj_remove_flag(s_roll_list, LV_OBJ_FLAG_SCROLLABLE);  // s_roll_scroll scrolls
 
+    s_roll_page = 0;
     update_roll_call();
     ui_set_card_capture(on_session_card);
 }
@@ -584,7 +649,7 @@ static void style_roll_chip(const roll_chip_t* c) {
     uint32_t bg = here ? THEME_SUCCESS_SOFT : THEME_SURFACE;
     uint32_t edge = here ? THEME_SUCCESS : THEME_BORDER;
     const char* trail_icon = here ? LV_SYMBOL_OK : "";
-    uint32_t trail_color = here ? THEME_SUCCESS : THEME_MUTED;
+    uint32_t trail_color = here ? THEME_SUCCESS_TEXT : THEME_MUTED;
     char sub[40] = "";
     if (s_cls->timed_attendance) {
         att_state_t s = attendance_tap_state(st->id, esp_timer_get_time(),
@@ -593,7 +658,7 @@ static void style_roll_chip(const roll_chip_t* c) {
             bg = THEME_WARNING_SOFT;
             edge = THEME_WARNING;
             trail_icon = LV_SYMBOL_REFRESH;
-            trail_color = THEME_WARNING;
+            trail_color = THEME_WARNING_TEXT;
             if (s.remaining > 0) {
                 snprintf(sub, sizeof(sub), "in class %d min - %d to go", s.minutes, s.remaining);
             } else {
@@ -608,7 +673,7 @@ static void style_roll_chip(const roll_chip_t* c) {
     lv_obj_set_style_border_color(c->chip, lv_color_hex(edge), 0);
     if (c->sub) {
         lv_label_set_text(c->sub, sub[0] ? sub : st->id);
-        lv_obj_set_style_text_color(c->sub, lv_color_hex(here ? THEME_SUCCESS : THEME_MUTED), 0);
+        lv_obj_set_style_text_color(c->sub, lv_color_hex(here ? THEME_SUCCESS_TEXT : THEME_MUTED), 0);
     }
     if (c->trail) {
         lv_label_set_text(c->trail, trail_icon);
@@ -648,15 +713,29 @@ static void update_roll_call(void) {
     for (int j = 0; j < total; j++) order[j] = s_cls->roster[j];
     qsort(order, total, sizeof(order[0]), roster_name_cmp);
 
+    // Count the matches first, so the page can be clamped before anything is
+    // built (a search or a roster change can leave it past the end).
     int matched = 0;  // all matches
-    int shown = 0;    // chips actually built
+    for (int j = 0; j < total; j++) {
+        const student_t* st = roster_student_at(order[j]);
+        if (!st) continue;
+        if (q[0] && !ui_text_contains(st->name, q) && !ui_id_contains(st->id, q)) continue;
+        matched++;
+    }
+    const int pages = matched > 0 ? (matched + ROLL_MAX_ROWS - 1) / ROLL_MAX_ROWS : 1;
+    if (s_roll_page >= pages) s_roll_page = pages - 1;
+    if (s_roll_page < 0) s_roll_page = 0;
+    const int first = s_roll_page * ROLL_MAX_ROWS;  // index of the page's first match
+
+    int seen = 0;   // matches walked so far
+    int shown = 0;  // chips actually built
     for (int j = 0; j < total; j++) {
         int idx = order[j];
         const student_t* st = roster_student_at(idx);
         if (!st) continue;
-        if (q[0] && !ui_text_contains(st->name, q) && !ui_text_contains(st->id, q)) continue;
-        matched++;
-        if (shown >= ROLL_MAX_ROWS) continue;  // counted, not drawn
+        if (q[0] && !ui_text_contains(st->name, q) && !ui_id_contains(st->id, q)) continue;
+        const int pos = seen++;
+        if (pos < first || shown >= ROLL_MAX_ROWS) continue;  // another page
         shown++;
 
         lv_obj_t* chip = ui_make_card(s_roll_list);
@@ -708,25 +787,56 @@ static void update_roll_call(void) {
         return;
     }
 
-    // Say plainly when the list is cut short — a student missing from the roll
-    // call would otherwise look like they are not enrolled. Built last (that is
-    // where the counts are known) and moved above the chips.
-    bool truncated = matched > shown;
-    if (!truncated && !q[0]) return;  // full list, no query: the summary says it all
+    // Say plainly which slice of the list this is - a student missing from the
+    // roll call would otherwise look like they are not enrolled. Built last
+    // (that is where the counts are known) and moved above the chips.
+    bool paged = matched > ROLL_MAX_ROWS;
+    if (!paged && !q[0]) return;  // full list, no query: the summary says it all
     char head[96];
-    if (truncated) {
-        snprintf(head, sizeof(head), "Showing %d of %d - search to narrow the list", shown,
+    if (paged) {
+        snprintf(head, sizeof(head), "Showing %d-%d of %d (by name)", first + 1, first + shown,
                  matched);
     } else {
         snprintf(head, sizeof(head), "%d match%s", matched, matched == 1 ? "" : "es");
     }
-    lv_obj_t* count = ui_make_label(s_roll_list, head, truncated ? THEME_WARNING : THEME_MUTED,
-                                    &lv_font_montserrat_14);
+    lv_obj_t* count = ui_make_label(s_roll_list, head, THEME_MUTED, &lv_font_montserrat_14);
     lv_label_set_long_mode(count, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(count, LV_PCT(100));
     lv_obj_move_to_index(count, 0);
 
+    if (paged) {
+        lv_obj_t* pager = lv_obj_create(s_roll_list);
+        lv_obj_remove_style_all(pager);
+        lv_obj_set_size(pager, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(pager, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(pager, 10, 0);
+        lv_obj_remove_flag(pager, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t* prev = ui_make_button(pager, LV_SYMBOL_LEFT "  Previous", &theme_style_btn_outline,
+                                        roll_page_cb, (void*)(intptr_t)-1);
+        lv_obj_set_flex_grow(prev, 1);
+        lv_obj_t* next = ui_make_button(pager, "Next  " LV_SYMBOL_RIGHT, &theme_style_btn_outline,
+                                        roll_page_cb, (void*)(intptr_t)1);
+        lv_obj_set_flex_grow(next, 1);
+        if (s_roll_page == 0) {
+            lv_obj_add_state(prev, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(prev, LV_OPA_40, 0);
+        }
+        if (s_roll_page >= pages - 1) {
+            lv_obj_add_state(next, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(next, LV_OPA_40, 0);
+        }
+    }
+
     log_pool_peak(shown);
+}
+
+// Puts the selected day on the button. The calendar can be paged to another month,
+// where the highlighted day is out of sight and still the one that opens.
+static void show_selected_date(void) {
+    if (!s_open_btn) return;
+    lv_obj_t* label = lv_obj_get_child(s_open_btn, 0);
+    if (s_sel_date[0]) lv_label_set_text_fmt(label, "Open session - %s", s_sel_date);
+    else lv_label_set_text(label, "Open session");
 }
 
 static void cal_changed_cb(lv_event_t* e) {
@@ -740,21 +850,76 @@ static void cal_changed_cb(lv_event_t* e) {
         // Move the highlight box to the tapped day so the selection is visible.
         s_highlight = d;
         lv_calendar_set_highlighted_dates(cal, &s_highlight, 1);
+        if (s_open_btn) {
+            lv_obj_remove_state(s_open_btn, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(s_open_btn, LV_OPA_COVER, 0);
+        }
+        show_selected_date();
     }
 }
 
+// Opens the session for `date` and shows its roll call.
+static void do_open(const char* date) {
+    if (!attendance_open(s_cls->dir, date, esp_timer_get_time())) {
+        // The session is open but its file could not be read, so the roll call
+        // would show nobody present. Not saying so reads as "the marks are gone".
+        beeper_error();
+        ui_toast_show("Could not read this session from the SD card", false);
+    }
+    go_view(VIEW_SESSION);
+}
+
+static void switch_ok_cb(lv_event_t*) {
+    char date[12];
+    snprintf(date, sizeof(date), "%s", s_confirm_date);
+    close_confirm();
+    do_open(date);
+}
+
+// Opens `date`, asking first when that would replace a session that is open on
+// another date (or for another class). Only one session is open at a time, so
+// without the question a look at last week's roll call silently made last week
+// the live session - and every card tap after it landed in last week's file.
+static void request_open(const char* date) {
+    bool same = session_open_here() && strcmp(attendance_date(), date) == 0;
+    if (same) {
+        // Already the live session (its row is in the History list too). Opening
+        // it again would re-read the file and drop the unsaved timed minutes.
+        go_view(VIEW_SESSION);
+        return;
+    }
+    if (!attendance_is_open()) {
+        do_open(date);
+        return;
+    }
+    if (s_confirm) return;
+    snprintf(s_confirm_date, sizeof(s_confirm_date), "%s", date);
+    lv_obj_t* card = nullptr;
+    s_confirm = ui_modal_create(s_sh.root, UI_MODAL_CENTER, &card);
+    ui_modal_title(card, "Close the open session?", THEME_DANGER);
+    char body[160];
+    snprintf(body, sizeof(body),
+             "The session of %s (%s) is open. Opening %s closes it, and card taps will "
+             "then be recorded on %s.",
+             attendance_date(), attendance_dir(), date, date);
+    ui_modal_body(card, body);
+    ui_modal_actions(card, "Close and open", &theme_style_btn_danger, switch_ok_cb,
+                     confirm_cancel_cb);
+}
+
 static void open_selected_cb(lv_event_t*) {
-    if (!s_sel_date[0]) return;
-    attendance_open(s_cls->dir, s_sel_date, esp_timer_get_time());
-    rebuild_content();  // -> open roll call
+    if (!s_sel_date[0]) {
+        ui_toast_show("Tap the date of this class first", false);
+        return;
+    }
+    request_open(s_sel_date);
 }
 
 // Opens one of the listed dates (recent list or history) and shows it.
 static void open_date_cb(lv_event_t* e) {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     if (i < 0 || i >= s_dates_count) return;
-    attendance_open(s_cls->dir, s_dates[i], esp_timer_get_time());
-    go_view(VIEW_SESSION);  // a tapped history/recent date opens into the session
+    request_open(s_dates[i]);
 }
 
 // One tappable "date — N/total present" row. With show_pct, the attendance
@@ -768,8 +933,10 @@ static void add_date_row(lv_obj_t* parent, int i, bool show_pct) {
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(row, open_date_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+    // Feedback first: the handler rebuilds the view and deletes this row, and
+    // callbacks registered after it would never run (the tap tick was lost).
     ui_add_press_feedback(row);
+    lv_obj_add_event_cb(row, open_date_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
 
     ui_make_label(row, s_dates[i], THEME_TEXT, &lv_font_montserrat_14);
     char sub[40];
@@ -785,19 +952,22 @@ static void add_date_row(lv_obj_t* parent, int i, bool show_pct) {
 static void build_session_closed(void) {
     s_dates_count = attendance_list_dates(s_cls->dir, s_dates, MAX_DATES);
     int y = 2026, m = 1, d = 1;
- 
-    // The calendar defaults to the current date, but if the class has any
-    // sessions already, preselect the most recent one. The professor can then  
-    // tap a different date if they want to open a new session.
-    if(set_rtc()){
+
+    // With a clock, today is preselected. Without one NOTHING is: the calendar
+    // only opens on the month of the last session (if any), and the professor
+    // has to tap the day. Preselecting the previous session's date meant one
+    // tap on "Open session" merged today's class into that one's file.
+    const bool clock = set_rtc();
+    if (clock) {
         rtc_time_t now = rtc_now();
         y = now.year;
         m = now.month;
         d = now.day;
-    } else if (s_dates_count > 0){
-        sscanf(s_dates[0], "%d-%d-%d", &y, &m, &d);
+        snprintf(s_sel_date, sizeof(s_sel_date), "%04d-%02d-%02d", y, m, d);
+    } else {
+        if (s_dates_count > 0) sscanf(s_dates[0], "%d-%d-%d", &y, &m, &d);
+        s_sel_date[0] = '\0';
     }
-    snprintf(s_sel_date, sizeof(s_sel_date), "%04d-%02d-%02d", y, m, d);
 
     lv_obj_t* card = ui_make_card(s_content);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
@@ -805,25 +975,45 @@ static void build_session_closed(void) {
 
     ui_make_label(card, "Open a session", THEME_PRIMARY, &lv_font_montserrat_20);
     lv_obj_t* hint = ui_make_label(
-        card, "Confirm the date, then open session",
-        THEME_MUTED, &lv_font_montserrat_14);
+        card,
+        clock ? "Confirm the date, then open session"
+              : "Clock not set - tap the date of this class, then open session",
+        clock ? THEME_MUTED : THEME_WARNING_TEXT, &lv_font_montserrat_14);
     lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(hint, LV_PCT(100));
 
     lv_obj_t* cal = lv_calendar_create(card);
     lv_obj_set_size(cal, LV_PCT(100), 300);
     lv_calendar_set_showed_date(cal, y, m);
-    // Highlight = the current selection (placeholder at first, follows taps).
-    s_highlight.year = y;
-    s_highlight.month = m;
-    s_highlight.day = d;
-    lv_calendar_set_highlighted_dates(cal, &s_highlight, 1);
-    lv_calendar_header_dropdown_create(cal);
+    // Highlight = the current selection (follows taps; none until one is made
+    // when there is no clock).
+    if (clock) {
+        s_highlight.year = y;
+        s_highlight.month = m;
+        s_highlight.day = d;
+        lv_calendar_set_highlighted_dates(cal, &s_highlight, 1);
+    }
+    // LVGL's built-in year list is fixed and ends at 2026, and the header picks
+    // its row as (first year - shown year) - so a later year could neither be
+    // chosen nor shown correctly. Build one around the year on screen.
+    static char years[10 * 5 + 1];
+    size_t yl = 0;
+    for (int yy = y + 2; yy >= y - 7 && yl + 5 < sizeof(years); yy--) {
+        yl += snprintf(years + yl, sizeof(years) - yl, "%s%04d", yl ? "\n" : "", yy);
+    }
+    lv_obj_t* cal_header = lv_calendar_header_dropdown_create(cal);
+    lv_calendar_header_dropdown_set_year_list(cal, years);
+    lv_obj_send_event(cal_header, LV_EVENT_VALUE_CHANGED, nullptr);  // reselect the shown year
     lv_obj_add_event_cb(cal, cal_changed_cb, LV_EVENT_VALUE_CHANGED, nullptr);
 
-    lv_obj_t* open = ui_make_button(card, "Open session", &theme_style_btn_primary,
-                                    open_selected_cb, nullptr);
-    lv_obj_set_width(open, LV_PCT(100));
+    s_open_btn = ui_make_button(card, "Open session", &theme_style_btn_primary,
+                                open_selected_cb, nullptr);
+    lv_obj_set_width(s_open_btn, LV_PCT(100));
+    show_selected_date();
+    if (!clock) {
+        lv_obj_add_state(s_open_btn, LV_STATE_DISABLED);  // until a day is tapped
+        lv_obj_set_style_opa(s_open_btn, LV_OPA_40, 0);
+    }
 
     // Just the most recent session, as a shortcut back into it. The full list
     // lives in the History view; repeating it here meant a scrollable box inside
@@ -871,8 +1061,10 @@ static void build_history(void) {
         return;
     }
 
-    ui_make_label(s_content, "Past sessions (tap to edit)", THEME_PRIMARY,
-                  &lv_font_montserrat_20);
+    ui_make_label(s_content,
+                  s_dates_count == MAX_DATES ? "Last 24 sessions (tap to edit)"
+                                             : "Past sessions (tap to edit)",
+                  THEME_PRIMARY, &lv_font_montserrat_20);
     for (int i = 0; i < s_dates_count; i++) add_date_row(s_content, i, true);
 }
 
@@ -885,10 +1077,21 @@ static void select_existing_cb(lv_event_t* e) {
 }
 
 static void add_manual_cb(lv_event_t*) {
-    // Prefill the name with the search text (usually a name that wasn't found).
+    // Prefill from the search text that found nobody. The search box has the
+    // numeric keypad, so that text is normally an ID number - which used to land
+    // in the NAME field. Digits go to the ID, anything else to the name.
     const char* q = s_search_ta ? lv_textarea_get_text(s_search_ta) : "";
-    snprintf(s_new_name, sizeof(s_new_name), "%s", q);
+    bool digits = q[0] != '\0';
+    for (const char* p = q; *p; p++) {
+        if (*p < '0' || *p > '9') digits = false;
+    }
     s_new_id[0] = '\0';
+    s_new_name[0] = '\0';
+    if (digits) {
+        snprintf(s_new_id, sizeof(s_new_id), "%s", q);
+    } else {
+        snprintf(s_new_name, sizeof(s_new_name), "%s", q);
+    }
     s_new_turma[0] = '\0';
     enroll_goto(ENROLL_MANUAL);
 }
@@ -912,7 +1115,7 @@ static void update_results(void) {
         const student_t* st = roster_student_at(idx);
         if (!st) continue;
         if (s_unregistered_only && st->rfid_uid[0]) continue;
-        if (!ui_text_contains(st->name, q) && !ui_text_contains(st->id, q)) continue;
+        if (!ui_text_contains(st->name, q) && !ui_id_contains(st->id, q)) continue;
 
         matched++;
         if (shown >= ENROLL_MAX_ROWS) continue;  // counted, not drawn
@@ -922,15 +1125,15 @@ static void update_results(void) {
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(row, 2, 0);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        ui_add_press_feedback(row);  // before the handler, which deletes the row
         lv_obj_add_event_cb(row, select_existing_cb, LV_EVENT_CLICKED, (void*)(intptr_t)idx);
-        ui_add_press_feedback(row);
 
         // Matches the roll-call chips (16): both are student rows picked out at
         // a glance, so they read at the same size.
         ui_label_fit(ui_make_label(row, st->name, THEME_TEXT, &lv_font_montserrat_16));
         char sub[72];
         snprintf(sub, sizeof(sub), "%s%s", st->id, st->rfid_uid[0] ? "   card registered" : "");
-        ui_label_fit(ui_make_label(row, sub, st->rfid_uid[0] ? THEME_SUCCESS : THEME_MUTED,
+        ui_label_fit(ui_make_label(row, sub, st->rfid_uid[0] ? THEME_SUCCESS_TEXT : THEME_MUTED,
                                    &lv_font_montserrat_16));
         shown++;
     }
@@ -951,7 +1154,7 @@ static void update_results(void) {
             snprintf(head, sizeof(head), "%d student%s in this class", matched,
                      matched == 1 ? "" : "s");
         }
-        lv_obj_t* count = ui_make_label(s_results, head, truncated ? THEME_WARNING : THEME_MUTED,
+        lv_obj_t* count = ui_make_label(s_results, head, truncated ? THEME_WARNING_TEXT : THEME_MUTED,
                                         &lv_font_montserrat_14);
         lv_label_set_long_mode(count, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(count, LV_PCT(100));
@@ -1019,6 +1222,10 @@ static void build_enroll_search(void) {
     lv_obj_set_flex_grow(tlabel, 1);
     lv_label_set_long_mode(tlabel, LV_LABEL_LONG_WRAP);
     lv_obj_t* sw = lv_switch_create(trow);
+    // The switch is only 30 px tall and its extended click area ends at this row's
+    // edge, so the row has to be as tall as the target.
+    lv_obj_set_style_pad_ver(trow, 14, 0);
+    lv_obj_set_ext_click_area(sw, 14);
     if (s_unregistered_only) lv_obj_add_state(sw, LV_STATE_CHECKED);
     lv_obj_add_event_cb(sw, toggle_cb, LV_EVENT_VALUE_CHANGED, nullptr);
 
@@ -1059,6 +1266,17 @@ static void manual_continue_cb(lv_event_t*) {
         ui_toast_show("Enter both name and ID", false);
         return;
     }
+    // Catch a taken ID here, not after the card tap: at that step the flow
+    // re-arms for "another card", which cannot fix a duplicate ID.
+    for (int i = 0; i < roster_student_count(); i++) {
+        const student_t* other = roster_student_at(i);
+        if (other && strcmp(other->id, id) == 0) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "ID %s already belongs to %s", id, other->name);
+            ui_toast_show(msg, false);
+            return;
+        }
+    }
     snprintf(s_new_id, sizeof(s_new_id), "%s", id);
     snprintf(s_new_name, sizeof(s_new_name), "%s", name);
     snprintf(s_new_turma, sizeof(s_new_turma), "%s", lv_textarea_get_text(s_manual_turma_ta));
@@ -1074,7 +1292,7 @@ static void build_enroll_manual(void) {
     ui_make_label(card, "Add new student", THEME_PRIMARY, &lv_font_montserrat_20);
 
     ui_make_label(card, "Student ID", THEME_TEXT, &lv_font_montserrat_14);
-    s_manual_id_ta = keyboard_make_textarea(card, "e.g. 2024-0123", 19,  // schema cap
+    s_manual_id_ta = keyboard_make_textarea(card, "e.g. 20240123", 19,  // schema cap
                                             LV_KEYBOARD_MODE_NUMBER);
     if (s_new_id[0]) lv_textarea_set_text(s_manual_id_ta, s_new_id);
 
@@ -1097,7 +1315,11 @@ static void build_enroll_manual(void) {
 
 // --- Enroll: wait for card --------------------------------------------------
 
-static void wait_cancel_cb(lv_event_t*) { enroll_goto(ENROLL_SEARCH); }
+// A new student goes back to the form (still filled in from s_new_*), so a
+// cancel does not throw away what was typed; an existing one, to the search.
+static void wait_cancel_cb(lv_event_t*) {
+    enroll_goto(s_sel_is_new ? ENROLL_MANUAL : ENROLL_SEARCH);
+}
 
 // Runs on the LVGL thread (via the card-capture path) when a card is tapped.
 static void on_enroll_card(const char* uid_hex) {
@@ -1116,9 +1338,10 @@ static void on_enroll_card(const char* uid_hex) {
         // Enrolling always happens during an open session: check the student
         // in right away.
         bool checked_in = false;
+        bool check_in_failed = false;
         if (sid && session_open_here()) {
-            attendance_set(sid, true);
-            checked_in = true;
+            checked_in = attendance_set(sid, true);
+            check_in_failed = !checked_in;
         }
 
         // The card was just bound to this student, so the class roster resolves
@@ -1141,6 +1364,10 @@ static void on_enroll_card(const char* uid_hex) {
             char msg[128];
             snprintf(msg, sizeof(msg), "%s%s", r.message, checked_in ? " - checked in" : "");
             ui_toast_show(msg, true);
+        }
+        if (check_in_failed) {
+            beeper_error();
+            ui_toast_show("Enrolled, but the check-in was NOT saved - check the SD card", false);
         }
     } else {
         beeper_error();
@@ -1253,7 +1480,7 @@ static void build_hub(void) {
         lv_obj_set_style_pad_row(rc, 8, 0);
         lv_obj_set_style_border_color(rc, lv_color_hex(THEME_SUCCESS), 0);
         lv_obj_set_style_border_width(rc, 2, 0);
-        ui_make_label(rc, LV_SYMBOL_PLAY "  Session in progress", THEME_SUCCESS,
+        ui_make_label(rc, LV_SYMBOL_PLAY "  Session in progress", THEME_SUCCESS_TEXT,
                       &lv_font_montserrat_20);
         char sub[56];
         snprintf(sub, sizeof(sub), "%s   %d/%d present", attendance_date(),
@@ -1298,6 +1525,7 @@ static void forget_view_widgets(void) {
     s_manual_id_ta = nullptr;
     s_manual_name_ta = nullptr;
     s_manual_turma_ta = nullptr;
+    s_open_btn = nullptr;
 }
 
 // Shows the green header "session open" chip while a session is open for this
@@ -1350,6 +1578,7 @@ static void rebuild_content(void) {
     ui_set_card_capture(nullptr);
     keyboard_hide();
     close_presence_feedback();
+    close_confirm();
     update_session_badge();
 
     forget_view_widgets();
@@ -1427,6 +1656,11 @@ static lv_obj_t* create(void) {
 void scr_class_request_session_view(void) { s_pending_session_view = true; }
 void scr_class_request_enroll_view(void) { s_pending_enroll_view = true; }
 
+bool scr_class_showing_roll_call(void) {
+    return scr_mgr_current() == SCREEN_CLASS && s_cls && s_view == VIEW_SESSION &&
+           session_open_here();
+}
+
 static void on_show(void* arg) {
     if (arg) s_cls = (const class_rec_t*)arg;
     // Attendance only: s_cls points into roster storage, which a reload rewrites.
@@ -1449,10 +1683,11 @@ static void on_show(void* arg) {
 }
 
 static void on_hide(void) {
-    keyboard_set_visibility_cb(nullptr);  // never fire against a torn-down layout
-    keyboard_hide();
+    keyboard_hide();  // first, while the callback can still take the padding back
+    keyboard_set_visibility_cb(nullptr);  // then never fire against a torn-down layout
     ui_set_card_capture(nullptr);
     close_presence_feedback();
+    close_confirm();
 }
 
 const screen_t scr_class = {

@@ -86,12 +86,18 @@ static bool in_this_class(int student_idx) {
 static void report(const roster_result_t& r, const char* student_id) {
     char msg[128];
     const char* suffix = "";
+    bool ok = r.ok;
     if (r.ok && student_id && student_id[0] && session_open_here()) {
-        attendance_set(student_id, true);
-        suffix = " - checked in";
+        // Only claim the check-in if the line reached the card.
+        if (attendance_set(student_id, true)) {
+            suffix = " - checked in";
+        } else {
+            suffix = " - check-in NOT saved (SD card)";
+            ok = false;
+        }
     }
     snprintf(msg, sizeof(msg), "%s%s", r.message, suffix);
-    ui_toast_show(msg, r.ok);
+    ui_toast_show(msg, ok);
 }
 
 // --- confirm modal ----------------------------------------------------------
@@ -175,11 +181,11 @@ static void update_results(void) {
         ui_label_fit(ui_make_label(col, st->name, THEME_TEXT, &lv_font_montserrat_16));
         char sub[72];
         snprintf(sub, sizeof(sub), "%s%s", st->id, st->rfid_uid[0] ? "   card registered" : "");
-        ui_label_fit(ui_make_label(col, sub, st->rfid_uid[0] ? THEME_SUCCESS : THEME_MUTED,
+        ui_label_fit(ui_make_label(col, sub, st->rfid_uid[0] ? THEME_SUCCESS_TEXT : THEME_MUTED,
                                    &lv_font_montserrat_14));
 
         ui_make_label(row, here ? "In this class" : LV_SYMBOL_PLUS "  Add",
-                      here ? THEME_SUCCESS : THEME_PRIMARY, &lv_font_montserrat_14);
+                      here ? THEME_SUCCESS_TEXT : THEME_PRIMARY, &lv_font_montserrat_14);
         shown++;
     }
 
@@ -195,7 +201,7 @@ static void update_results(void) {
             snprintf(head, sizeof(head), "%d student%s on this card", matched,
                      matched == 1 ? "" : "s");
         }
-        lv_obj_t* count = ui_make_label(s_results, head, truncated ? THEME_WARNING : THEME_MUTED,
+        lv_obj_t* count = ui_make_label(s_results, head, truncated ? THEME_WARNING_TEXT : THEME_MUTED,
                                         &lv_font_montserrat_14);
         lv_label_set_long_mode(count, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(count, LV_PCT(100));
@@ -277,7 +283,7 @@ static void build_form(void) {
     lv_obj_set_width(hint, LV_PCT(100));
 
     ui_make_label(card, "Student ID", THEME_TEXT, &lv_font_montserrat_14);
-    s_form_id_ta = keyboard_make_textarea(card, "e.g. 2024-0123", 19, LV_KEYBOARD_MODE_NUMBER);
+    s_form_id_ta = keyboard_make_textarea(card, "e.g. 20240123", 19, LV_KEYBOARD_MODE_NUMBER);
 
     ui_make_label(card, "Full name", THEME_TEXT, &lv_font_montserrat_14);
     s_form_name_ta = keyboard_make_textarea(card, "Student name", 47, LV_KEYBOARD_MODE_TEXT_LOWER);
@@ -359,8 +365,8 @@ static void on_show(void* arg) {
 }
 
 static void on_hide(void) {
-    keyboard_set_visibility_cb(nullptr);  // never fire against a torn-down layout
-    keyboard_hide();
+    keyboard_hide();  // first, while the callback can still take the padding back
+    keyboard_set_visibility_cb(nullptr);  // then never fire against a torn-down layout
     close_confirm();
 }
 

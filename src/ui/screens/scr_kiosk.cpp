@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "app/pw_throttle.h"
 #include "app/auth.h"
 #include "app/credential.h"
 #include "app/roster.h"
@@ -166,6 +167,18 @@ static void kiosk_photo(lv_obj_t* parent, const student_t* st) {
     lv_obj_center(g);
 }
 
+// How many classes the student has missed, against what is allowed. Nothing at
+// all when the history could not be read: a 0 would be a promise.
+static void kiosk_absences(lv_obj_t* parent, const student_t* st) {
+    int limit = 0;
+    int freq = get_absence_service(s_cls, st->id, &limit);
+    if (freq < 0) return;
+    char line[48];
+    if (limit > 0) snprintf(line, sizeof(line), "Absences: %d of %d allowed", freq, limit);
+    else snprintf(line, sizeof(line), "Absences: %d", freq);
+    kiosk_label(parent, line, &lv_font_montserrat_20);
+}
+
 // `saved` false means the append to the SD card failed: the student is present
 // in RAM only. Amber instead of green, because a student who sees the green
 // panel has no reason to ever mention it to anyone.
@@ -187,26 +200,27 @@ static void show_success(const student_t* st, bool already, bool saved) {
     snprintf(line, sizeof(line), "ID %s", st->id);
     kiosk_label(p, line, &lv_font_montserrat_20);
     
-    int limit = 0;
-    int freq = get_absence_service(s_cls, st->id, &limit);
-    char freqline[32];
-    if (limit > 0) snprintf(freqline, sizeof(freqline), "FALTAS: %d/%d", freq, limit);
-    else snprintf(freqline, sizeof(freqline), "FALTAS: %d", freq);
-    kiosk_label(p, freqline, &lv_font_montserrat_20);
+    kiosk_absences(p, st);
 
     kiosk_label(p, saved ? attendance_date() : "Tell your professor",
                 &lv_font_montserrat_20);
     s_timer = lv_timer_create(result_timer_cb, RESULT_MS, nullptr);
 }
 
+// `typed` is the ID that was entered, or NULL for a card nobody is bound to.
 static void show_invalid(const char* typed) {
     beeper_error();
     lv_obj_t* p = make_result(THEME_DANGER);
     kiosk_label(p, LV_SYMBOL_CLOSE, &lv_font_montserrat_32);
     kiosk_label(p, "Not recognized", &lv_font_montserrat_32);
     char line[80];
-    snprintf(line, sizeof(line), "\"%s\" is not in this class", typed);
+    if (typed) {
+        snprintf(line, sizeof(line), "ID %s is not in this class", typed);
+    } else {
+        snprintf(line, sizeof(line), "This card is not registered in this class");
+    }
     kiosk_label(p, line, &lv_font_montserrat_20);
+    kiosk_label(p, "Ask your professor", &lv_font_montserrat_20);
     s_timer = lv_timer_create(result_timer_cb, RESULT_MS, nullptr);
 }
 
@@ -268,12 +282,7 @@ static void show_timed_result(const student_t* st, att_state_t s) {
     kiosk_label(p, st->name, &lv_font_montserrat_32);
     kiosk_label(p, sub, &lv_font_montserrat_20);
 
-    int limit = 0;
-    int freq = get_absence_service(s_cls, st->id, &limit);
-    char freqline[32];
-    if (limit > 0) snprintf(freqline, sizeof(freqline), "FREQ: %d/%d", freq, limit);
-    else snprintf(freqline, sizeof(freqline), "FREQ: %d", freq);
-    kiosk_label(p, freqline, &lv_font_montserrat_20);
+    kiosk_absences(p, st);
     
     s_timer = lv_timer_create(result_timer_cb, RESULT_MS, nullptr);
 }
@@ -295,15 +304,19 @@ static void kiosk_register(const student_t* st) {
 
 static const student_t* s_verify_st = nullptr;  // student awaiting a face-verify
 
-static void kiosk_verify_done(bool verified) {
-    if (verified && s_verify_st) {
+// Cancel says nothing: whoever pressed it knows, and the next in line should not
+// have to wait out a red panel about a face.
+static void kiosk_verify_done(face_verify_result_t result) {
+    if (result == FACE_VERIFY_OK && s_verify_st) {
         kiosk_register(s_verify_st);
-    } else {
+    } else if (result != FACE_VERIFY_CANCELLED) {
         beeper_error();
         lv_obj_t* p = make_result(THEME_DANGER);
         kiosk_photo(p, s_verify_st);
-        kiosk_label(p, "No face detected", &lv_font_montserrat_32);
-        kiosk_label(p, "Please tap again", &lv_font_montserrat_20);
+        kiosk_label(p, "Not checked in", &lv_font_montserrat_32);
+        kiosk_label(p, result == FACE_VERIFY_ERROR ? "Face check-in failed - tell your professor"
+                                                   : "No face was detected - please tap again",
+                    &lv_font_montserrat_20);
         s_timer = lv_timer_create(result_timer_cb, RESULT_MS, nullptr);
     }
     s_verify_st = nullptr;
@@ -329,6 +342,8 @@ static bool check_in(const student_t* st) {
             kiosk_label(p, face_detection_model_unavailable() ? "Face check-in unavailable"
                                                               : "Camera unavailable",
                         &lv_font_montserrat_32);
+            kiosk_label(p, "You were NOT checked in - tell your professor",
+                        &lv_font_montserrat_20);
             s_timer = lv_timer_create(result_timer_cb, RESULT_MS, nullptr);
             return false;
         }
@@ -361,7 +376,7 @@ static void on_kiosk_card(const char* uid_hex) {
     if (st) {
         async = check_in(st);
     } else {
-        show_invalid("card");
+        show_invalid(nullptr);
     }
     if (!async) ui_set_card_capture(on_kiosk_card);  // stay armed (verify re-arms itself)
 }
@@ -391,7 +406,17 @@ static void kb_key_beep_cb(lv_event_t*) { beeper_touch(); }  // tick on each key
 //      professor password closes it. This is the fallback for a professor who
 //      has no card bound, or whose card isn't to hand.
 
+// The exit modal closes by itself after this long without input. Left open, it
+// diverts every card tap to the professor gate - so one tap on the X by a
+// student stalled check-in for the whole class until someone pressed Cancel.
+static constexpr uint32_t EXIT_IDLE_MS = 20000;
+static lv_timer_t* s_exit_timer = nullptr;
+
 static void close_exit_modal(void) {
+    if (s_exit_timer) {
+        lv_timer_delete(s_exit_timer);
+        s_exit_timer = nullptr;
+    }
     if (s_exit_modal) {
         keyboard_hide();
         lv_obj_delete(s_exit_modal);
@@ -416,23 +441,54 @@ static void on_exit_card(const char* uid_hex) {
         beeper_error();
         ui_toast_show("Not a professor card", false);
         ui_set_card_capture(on_exit_card);  // stay armed for another try
-    }
-}
-
-static void exit_pw_ok_cb(lv_event_t*) {
-    const char* pw = s_exit_ta ? lv_textarea_get_text(s_exit_ta) : "";
-    teacher_t who;
-    if (auth_lookup_password(pw, &who)) {
-        do_exit();
-    } else {
-        beeper_error();
-        ui_toast_show("Wrong password", false);
+        if (s_exit_timer) lv_timer_reset(s_exit_timer);
     }
 }
 
 static void exit_cancel_cb(lv_event_t*) {
     close_exit_modal();
     ui_set_card_capture(on_kiosk_card);  // back to student check-in
+}
+
+static void exit_idle_cb(lv_timer_t*) { exit_cancel_cb(nullptr); }
+static void exit_typing_cb(lv_event_t*) {
+    if (s_exit_timer) lv_timer_reset(s_exit_timer);
+}
+
+// Says how long the password is refused for. True when it is.
+static bool exit_pw_throttled(void) {
+    uint32_t wait_s = pw_throttle_remaining_s(PW_GATE_KIOSK, lv_tick_get());
+    if (wait_s == 0) return false;
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Too many attempts - wait %us or tap a professor card",
+             (unsigned)wait_s);
+    beeper_error();
+    ui_toast_show(msg, false);
+    return true;
+}
+
+static void exit_pw_ok_cb(lv_event_t*) {
+    // The kiosk has a budget of its own with a short ceiling (app/pw_throttle.h):
+    // students are alone with this keypad for a whole class, and what they do to it
+    // must not keep the professor waiting.
+    if (exit_pw_throttled()) return;
+    const char* pw = s_exit_ta ? lv_textarea_get_text(s_exit_ta) : "";
+    if (!pw[0]) {  // not a guess: must not count against the professor
+        beeper_error();
+        return;
+    }
+    teacher_t who;
+    if (auth_lookup_password(pw, &who)) {
+        pw_throttle_reset();
+        do_exit();
+    } else {
+        pw_throttle_note_failure(PW_GATE_KIOSK, lv_tick_get());
+        beeper_error();
+        ui_toast_show("Wrong password", false);
+        // A miss closes the gate, so each guess costs a trip back through it and
+        // students waiting behind can check in meanwhile.
+        exit_cancel_cb(nullptr);
+    }
 }
 
 static void open_exit_modal(void) {
@@ -453,6 +509,8 @@ static void open_exit_modal(void) {
     lv_textarea_set_password_mode(s_exit_ta, true);
     keyboard_show(s_exit_ta, LV_KEYBOARD_MODE_NUMBER);
     keyboard_set_ready_cb(exit_pw_ok_cb);
+    lv_obj_add_event_cb(s_exit_ta, exit_typing_cb, LV_EVENT_VALUE_CHANGED, nullptr);
+    s_exit_timer = lv_timer_create(exit_idle_cb, EXIT_IDLE_MS, nullptr);
 
     ui_modal_actions(card, "Exit", &theme_style_btn_primary, exit_pw_ok_cb, exit_cancel_cb);
 
@@ -503,8 +561,9 @@ static lv_obj_t* create(void) {
     lv_obj_set_style_radius(exit, 10, 0);
     lv_obj_set_style_bg_color(exit, lv_color_hex(THEME_ON_PRIMARY), 0);
     lv_obj_set_style_bg_opa(exit, LV_OPA_20, 0);
-    lv_obj_add_event_cb(exit, exit_cb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_set_ext_click_area(exit, 12);  // 44 px drawn, ~68 px to the finger
     ui_add_press_feedback(exit);
+    lv_obj_add_event_cb(exit, exit_cb, LV_EVENT_CLICKED, nullptr);
     lv_obj_center(ui_make_label(exit, LV_SYMBOL_CLOSE, THEME_ON_PRIMARY, &lv_font_montserrat_20));
 
     // Body: entry card centered between the header and the keypad.
@@ -564,6 +623,9 @@ static void on_show(void* arg) {
     keyboard_hide();  // the shared keyboard from other screens; kiosk uses its own
     dismiss_result();
     close_exit_modal();
+    // The absence count shown on each check-in is tallied once and cached;
+    // start every kiosk run from the card's current history.
+    absence_service_invalidate();
     // Warming the camera also loads the model, which can decline (no model
     // files, or not enough internal RAM). That is reported per check-in by the
     // face_detection_model_unavailable() gate below rather than guessed at here:

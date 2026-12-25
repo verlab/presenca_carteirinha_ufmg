@@ -41,6 +41,7 @@ static char s_date[12];
 static char s_code[24];
 static face_verify_done_cb s_done = nullptr;
 static int64_t s_start_us = 0;
+static uint32_t s_start_seq = 0;  // newest camera frame when the overlay opened
 static int64_t s_timeout_us = 0;
 
 // Tears down the overlay + timer (keeps the preview buffer for reuse). Returns
@@ -67,9 +68,9 @@ static face_verify_done_cb take_down(void) {
     return cb;
 }
 
-static void finish(bool verified) {
+static void finish(face_verify_result_t result) {
     face_verify_done_cb cb = take_down();
-    if (cb) cb(verified);
+    if (cb) cb(result);
 }
 
 // Animation target: the white sheet's background opacity.
@@ -93,18 +94,29 @@ static void flash(void) {
     lv_anim_start(&a);
 }
 
+// Not while the captured shot is being held: by then the photo is saved and the
+// check-in is about to be registered.
+static void cancel_cb(lv_event_t*) {
+    if (!s_freeze_until_us) finish(FACE_VERIFY_CANCELLED);
+}
+
 static void verify_tick(lv_timer_t*) {
     // Holding the captured shot: deliberately do NOT pull a new frame, so s_buf
     // (and therefore what's on screen) stays the exact image that was saved.
     // The tap is registered when the hold ends.
     if (s_freeze_until_us) {
-        if (esp_timer_get_time() >= s_freeze_until_us) finish(true);
+        if (esp_timer_get_time() >= s_freeze_until_us) finish(FACE_VERIFY_OK);
         return;
     }
 
     face_box_t boxes[FACE_MAX_BOXES];
-    int n = face_detection_snapshot(s_buf, boxes, FACE_MAX_BOXES);
+    uint32_t seq = 0;
+    int n = face_detection_snapshot(s_buf, boxes, FACE_MAX_BOXES, &seq);
     if (n >= 0) lv_obj_invalidate(s_img);  // same buffer, new pixels
+    // Only a frame captured AFTER this overlay opened may verify. The service
+    // keeps its newest frame across a pause or a stalled camera, and that frame
+    // can still hold the previous student's face.
+    const bool fresh = seq != s_start_seq;
 
     for (int i = 0; i < FACE_MAX_BOXES; i++) {
         if (n >= 0 && i < n) {
@@ -122,7 +134,7 @@ static void verify_tick(lv_timer_t*) {
     int remain = (int)((left_us + 999999) / 1000000);       // seconds, rounded up
     lv_arc_set_value(s_arc, (int32_t)(left_us / 1000));      // ms remaining -> ring
 
-    if (n >= 1) {
+    if (n >= 1 && fresh) {
         // Face seen. Stop refreshing the preview FIRST: s_buf now holds exactly
         // the frame we are about to save, so the frozen image on screen is the
         // photo itself, not a later one.
@@ -157,7 +169,7 @@ static void verify_tick(lv_timer_t*) {
     snprintf(c, sizeof(c), "%d", remain);
     lv_label_set_text(s_count_lbl, c);
     if (now - s_start_us >= s_timeout_us) {
-        finish(false);
+        finish(FACE_VERIFY_NO_FACE);
     }
 }
 
@@ -203,14 +215,16 @@ void face_verify_open(const char* student_id, const char* student_name, const ch
         // every touch, everywhere, forever. Tear it down and continue.
         ESP_LOGW(TAG, "verify overlay already open — force-closing the stale one");
         face_verify_done_cb stale = take_down();
-        if (stale) stale(false);  // let the stranded caller finish its flow
+        // Let the stranded caller finish its flow - unless it is this one, which
+        // has already moved on to the verify it is asking for now.
+        if (stale && stale != done) stale(FACE_VERIFY_CANCELLED);
     }
     if (!s_buf) {
         s_buf = (uint8_t*)heap_caps_aligned_calloc(128, 1, FACE_PREVIEW_W * FACE_PREVIEW_H * 2,
                                                    MALLOC_CAP_SPIRAM);
     }
-    if (!s_buf) {  // no preview buffer -> can't verify; fail open to the caller
-        if (done) done(false);
+    if (!s_buf) {  // no preview buffer -> can't verify; hand it back to the caller
+        if (done) done(FACE_VERIFY_ERROR);
         return;
     }
 
@@ -220,6 +234,7 @@ void face_verify_open(const char* student_id, const char* student_name, const ch
     s_done = done;
     s_freeze_until_us = 0;
     s_start_us = esp_timer_get_time();
+    s_start_seq = face_detection_frame_count();
     s_timeout_us = (int64_t)(timeout_s > 0 ? timeout_s : 1) * 1000000;
 
     // Full-bleed overlay: viewfinder pinned to the top, a controls block filling
@@ -344,6 +359,22 @@ void face_verify_open(const char* student_id, const char* student_name, const ch
     lv_label_set_text(s_status_lbl, "Looking for a face...");
     lv_obj_set_style_text_font(s_status_lbl, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(THEME_DARK_MUTED), 0);
+
+    // A way out: without it a student who tapped and walked away, or a blocked
+    // camera, held the kiosk for the whole countdown while the queue waited.
+    lv_obj_t* cancel = lv_button_create(body);
+    lv_obj_remove_style_all(cancel);
+    lv_obj_set_size(cancel, 200, 60);
+    lv_obj_set_style_radius(cancel, 12, 0);
+    lv_obj_set_style_border_width(cancel, 2, 0);
+    lv_obj_set_style_border_color(cancel, lv_color_hex(THEME_DARK_MUTED), 0);
+    ui_add_press_feedback(cancel);
+    lv_obj_add_event_cb(cancel, cancel_cb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t* cancel_lbl = lv_label_create(cancel);
+    lv_label_set_text(cancel_lbl, "Cancel");
+    lv_obj_set_style_text_font(cancel_lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(cancel_lbl, lv_color_hex(THEME_DARK_TEXT), 0);
+    lv_obj_center(cancel_lbl);
 
     // Shutter sheet, created last so it sits above everything in the overlay.
     // IGNORE_LAYOUT is required: the overlay is a flex column, so without it the

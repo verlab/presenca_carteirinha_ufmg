@@ -52,7 +52,7 @@ roster_status_t roster_get_status(void);
 // student 2023-9999 in roster"). Empty string when status is ROSTER_OK.
 void roster_get_error(char* out, size_t cap);
 
-// Read accessors. Pointers reference the service's static storage: valid
+// Read accessors. Pointers reference the service's own storage: valid
 // only while the status is ROSTER_OK, and stable from then on (the loader
 // task exits once the data is valid). LVGL-thread reads are safe under that
 // rule. NULL/0 when out of range or data not loaded.
@@ -142,6 +142,38 @@ roster_result_t roster_class_add_existing(const char* class_code, int student_id
 // Rejects an id/name over the schema limits (19/47) rather than truncating.
 roster_result_t roster_class_add_new(const char* class_code, const char* id, const char* name,
                                      const char* turma);
+
+// --- Class update (update.tar, CONFIG_IMPORT.md 8) ---------------------------
+
+typedef struct {
+    const char* id;
+    const char* name;
+    const char* turma;  // "" or NULL: none given, whatever the class has is kept
+} roster_row_t;
+
+typedef struct {
+    int added;          // new to the device
+    int enrolled;       // new to the class (includes `added`)
+    int turma_changed;  // already in the class, under another turma
+    // In the class but not in the update: reported, never removed. Only students
+    // the update could have listed count: one of another turma is not missing from
+    // an update that covers a single turma.
+    int not_listed;
+    char not_listed_names[400];  // one per line, as many as fit whole
+} roster_merge_t;
+
+// Adds every row that is missing from the class, and from the registry, each file
+// written once. It only ever adds: cards, names already on the device, settings and
+// the other students stay as they are. Everything is checked before anything is
+// written, and doing it again changes nothing, so a failed one can be repeated.
+//
+// Students are appended, never reloaded, so class_rec_t pointers and student
+// indexes held by an open screen or session stay valid. LVGL thread (SD I/O).
+roster_result_t roster_class_merge(const char* class_code, const roster_row_t* rows, int count,
+                                   roster_merge_t* out);
+
+// Tells the avatar index that this student's photo was just written.
+void roster_note_photo(const char* student_id);
 
 // Whether photo check-in is enabled for this class (class.json "capture_photos";
 // a per-class option, there is no device-wide flag). False for a NULL class.

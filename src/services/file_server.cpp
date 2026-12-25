@@ -9,7 +9,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "services/class_update.h"
 #include "storage/sd_tree.h"
+#include "storage/sd_write.h"
 
 static const char* TAG = "fileserver";
 
@@ -30,6 +32,13 @@ static SemaphoreHandle_t s_exited = nullptr;  // given by the task once it is do
 static bool s_routes_registered = false;      // on() appends, so register once
 static File s_upload;
 static bool s_upload_ok = false;  // false makes /api/upload answer 500
+static size_t s_upload_len = 0;   // bytes received, checked against the file at the end
+
+// The class update upload (/update), kept apart from the file manager's.
+typedef enum : uint8_t { UPDATE_NONE, UPDATE_BUSY, UPDATE_OK, UPDATE_BAD, UPDATE_TOO_BIG } update_rx_t;
+static update_rx_t s_update_rx = UPDATE_NONE;
+static File s_update_file;
+static size_t s_update_len = 0;
 
 // Bumped on every successful change to the card. The UI compares it against its
 // own last-seen value to know when its cached view of the card went stale (see
@@ -74,6 +83,7 @@ a.btn{text-decoration:none}
   <div class="flex items-center justify-between mb-4">
     <div class="text-xl font-bold">SD File Manager</div>
     <div class="flex gap-2">
+      <a class="btn btn-green" href="/update">Class update</a>
       <button class="btn btn-slate" onclick="up()">Up</button>
       <button class="btn btn-blue" onclick="document.getElementById('fileinput').click()">Upload</button>
       <button class="btn btn-slate" onclick="load()">Refresh</button>
@@ -266,6 +276,95 @@ cur=hashPath(); load();      // load()'s replaceState seeds the first entry
 </script>
 </body></html>)HTMLDOC";
 
+// The class update page: pick an update.tar and it is applied. The work happens on
+// the LVGL thread (services/class_update), so the page polls for how it went.
+static const char UPDATE_HTML[] PROGMEM = R"HTMLDOC(<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Class update</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:ui-sans-serif,system-ui,Arial,sans-serif;background:#0f172a;color:#e2e8f0;line-height:1.5}
+main{max-width:36rem;margin:0 auto;padding:1.5rem 1rem}
+h1{font-size:1.4rem;margin:0 0 .5rem}
+.muted{color:#94a3b8}
+.zone{display:block;margin:1.25rem 0;padding:2.25rem 1rem;border:2px dashed #475569;border-radius:.75rem;text-align:center;cursor:pointer;background:#1e293b}
+.zone:hover,.zone.over,.zone:focus-within{border-color:#60a5fa}
+.zone.off{opacity:.5;pointer-events:none}
+.zone input{position:absolute;opacity:0;width:1px;height:1px}
+.bar{height:.6rem;border-radius:.3rem;background:#1e293b;overflow:hidden}
+.bar div{height:100%;width:0;background:#2563eb;transition:width .2s}
+.hidden{display:none}
+#state{font-size:1.1rem;font-weight:600;margin:1rem 0 .5rem}
+.ok{color:#4ade80}.bad{color:#f87171}
+ul{padding-left:1.2rem;margin:.25rem 0}
+a{color:#60a5fa}
+</style></head>
+<body><main>
+<h1>Class update</h1>
+<p class="muted">Choose the update file you prepared in the config-builder. Its new students and photos are added to the class. Cards, attendance and settings are kept, and nobody is removed.</p>
+<label id="zone" class="zone"><input id="file" type="file" accept=".tar">Choose the update .tar, or drop it here</label>
+<div id="bar" class="bar hidden"><div id="fill"></div></div>
+<p id="state" role="status"></p>
+<ul id="out"></ul>
+<p><a href="/">File manager</a></p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const LOST='Lost the connection to the device. Check that this computer is still on its WiFi network.';
+const many=(n,one,more)=>n+' '+(n===1?one:more);
+let busy=false;
+function say(t,c){$('state').textContent=t;$('state').className=c||'';}
+function bar(d,t){$('bar').classList.toggle('hidden',!(t>0));$('fill').style.width=(t>0?100*d/t:0)+'%';}
+function lock(b){busy=b;$('zone').classList.toggle('off',b);$('file').disabled=b;if(!b)$('file').value='';}
+function end(t,c){bar(0,0);say(t,c);lock(false);}
+function line(t){const li=document.createElement('li');li.textContent=t;$('out').appendChild(li);return li;}
+function send(f){
+  if(busy||!f)return;
+  $('out').replaceChildren();
+  if(!/\.tar$/i.test(f.name)){say('Choose the .tar file from the config-builder.','bad');return;}
+  lock(true);say('Sending the file...');
+  const x=new XMLHttpRequest(),fd=new FormData();
+  fd.append('file',f,f.name);
+  x.upload.onprogress=e=>{if(e.lengthComputable)bar(e.loaded,e.total);};
+  x.onload=()=>{if(x.status===202)poll(0);else end(x.responseText||'Error '+x.status,'bad');};
+  x.onerror=()=>end(LOST,'bad');
+  x.open('POST','/api/update');x.send(fd);
+}
+async function poll(misses){
+  let s;
+  try{s=await(await fetch('/api/update/status',{cache:'no-store'})).json();}
+  catch(e){if(misses>=20)return end(LOST,'bad');setTimeout(()=>poll(misses+1),500);return;}
+  if(s.state==='done'||s.state==='failed')return show(s);
+  say((s.stage||'Waiting for the device')+(s.total?' '+s.done+' of '+s.total:'')+'...');
+  bar(s.done,s.total);
+  setTimeout(()=>poll(0),400);
+}
+function show(s){
+  end(s.message,s.state==='done'?'ok':'bad');
+  if(s.enrolled)line(many(s.enrolled,'student','students')+' added to '+s.class+'. New students link their card on the device.');
+  if(s.turma_changed)line(many(s.turma_changed,'student','students')+' moved to another turma.');
+  if(s.photos_written)line(many(s.photos_written,'photo','photos')+' added or replaced.');
+  if(s.photos_skipped)line(many(s.photos_skipped,'photo','photos')+' could not be used.');
+  if(s.not_listed){
+    const li=line(many(s.not_listed,'student','students')+' in the class but not in this update (kept):');
+    const ul=document.createElement('ul');li.appendChild(ul);
+    const names=s.not_listed_names;
+    if(names.length<s.not_listed)names.push('and '+(s.not_listed-names.length)+' more');
+    names.forEach(n=>{const l=document.createElement('li');l.textContent=n;ul.appendChild(l);});
+  }
+}
+$('file').addEventListener('change',e=>send(e.target.files[0]));
+['dragenter','dragover'].forEach(t=>document.addEventListener(t,e=>{e.preventDefault();$('zone').classList.add('over');}));
+document.addEventListener('dragleave',e=>{if(!e.relatedTarget)$('zone').classList.remove('over');});
+document.addEventListener('drop',e=>{e.preventDefault();$('zone').classList.remove('over');send(e.dataTransfer.files[0]);});
+// Reopened while one is running: pick it up again.
+fetch('/api/update/status',{cache:'no-store'}).then(r=>r.json()).then(s=>{
+  if(!busy&&(s.state==='queued'||s.state==='applying')){lock(true);poll(0);}
+}).catch(()=>{});
+</script>
+</body></html>)HTMLDOC";
+
 // Normalizes a `path`/`dir` query arg to an absolute SD path (leading slash).
 static String arg_path(const char* key = "path") {
     String p = s_server.hasArg(key) ? s_server.arg(key) : String("/");
@@ -340,10 +439,9 @@ static void handle_save(void) {
         s_server.send(500, "text/plain", "open failed");
         return;
     }
-    size_t n = f.write((const uint8_t*)body.c_str(), body.length());
+    bool ok = sd_write_all(f, (const uint8_t*)body.c_str(), body.length());
     f.close();
-    bool ok = (n == body.length());
-    if (ok) s_writes++;
+    s_writes++;  // even a failed save has truncated the file
     s_server.send(ok ? 200 : 500, "text/plain", ok ? "saved" : "write failed");
 }
 
@@ -416,13 +514,16 @@ static void handle_upload_data(void) {
         String path = dir + name;
         s_upload = SD_MMC.open(path, FILE_WRITE, true);
         s_upload_ok = (bool)s_upload;
+        s_upload_len = 0;
         ESP_LOGI(TAG, "upload -> %s%s", path.c_str(), s_upload_ok ? "" : " (open failed)");
     } else if (up.status == UPLOAD_FILE_WRITE) {
         if (s_upload && s_upload.write(up.buf, up.currentSize) != up.currentSize) {
             s_upload_ok = false;  // card full or write error
         }
+        s_upload_len += up.currentSize;
     } else if (up.status == UPLOAD_FILE_END) {
         if (s_upload) {
+            if (!sd_write_confirm(s_upload, s_upload_len)) s_upload_ok = false;
             s_upload.close();
             s_writes++;
         }
@@ -433,6 +534,96 @@ static void handle_upload_data(void) {
         }
         s_upload_ok = false;
     }
+}
+
+// --- class update -------------------------------------------------------------
+
+static void handle_update_page(void) { s_server.send_P(200, "text/html", UPDATE_HTML); }
+
+static void handle_update_data(void) {
+    HTTPUpload& up = s_server.upload();
+    if (up.status == UPLOAD_FILE_START) {
+        s_update_len = 0;
+        if (!class_update_claim()) {
+            s_update_rx = UPDATE_BUSY;  // the file on the card is in use: leave it be
+            return;
+        }
+        s_update_file = SD_MMC.open(class_update_path(), FILE_WRITE, true);
+        s_update_rx = s_update_file ? UPDATE_OK : UPDATE_BAD;
+    } else if (s_update_rx != UPDATE_OK) {
+        return;
+    } else if (up.status == UPLOAD_FILE_WRITE) {
+        s_update_len += up.currentSize;
+        if (s_update_len > CLASS_UPDATE_MAX_BYTES) {
+            s_update_rx = UPDATE_TOO_BIG;
+        } else if (s_update_file.write(up.buf, up.currentSize) != up.currentSize) {
+            s_update_rx = UPDATE_BAD;
+        }
+        if (s_update_rx != UPDATE_OK) s_update_file.close();
+    } else if (up.status == UPLOAD_FILE_END) {
+        if (!sd_write_confirm(s_update_file, s_update_len)) s_update_rx = UPDATE_BAD;
+        s_update_file.close();
+    } else if (up.status == UPLOAD_FILE_ABORTED) {
+        // Nobody is left to answer, and handle_update_done() will not run.
+        s_update_file.close();
+        s_update_rx = UPDATE_NONE;
+        class_update_received("The upload was interrupted");
+    }
+}
+
+static void handle_update_done(void) {
+    const update_rx_t rx = s_update_rx;
+    s_update_rx = UPDATE_NONE;
+    switch (rx) {
+        case UPDATE_NONE:
+            s_server.send(400, "text/plain", "No file was sent");
+            return;
+        case UPDATE_BUSY:
+            s_server.send(409, "text/plain", "Another update is still being applied");
+            return;
+        case UPDATE_BAD:
+        case UPDATE_TOO_BIG: {
+            const char* why = rx == UPDATE_TOO_BIG ? "The update file is too large"
+                                                   : "Could not write the update to the SD card";
+            class_update_received(why);
+            s_server.send(rx == UPDATE_TOO_BIG ? 413 : 500, "text/plain", why);
+            return;
+        }
+        case UPDATE_OK:
+            break;
+    }
+    if (class_update_received(nullptr)) {
+        s_server.send(202, "text/plain", "received");
+    } else {
+        s_server.send(503, "text/plain", "The device is busy - try again");
+    }
+}
+
+static void handle_update_status(void) {
+    static const char* const STATES[] = {"idle",     "receiving", "queued",
+                                         "applying", "done",      "failed"};
+    class_update_status_t st;
+    class_update_get_status(&st);
+    JsonDocument doc;
+    doc["state"] = STATES[st.state];
+    doc["message"] = st.message;
+    doc["stage"] = st.stage;
+    doc["done"] = st.done;
+    doc["total"] = st.total;
+    doc["class"] = st.class_code;
+    doc["enrolled"] = st.enrolled;
+    doc["turma_changed"] = st.turma_changed;
+    doc["photos_written"] = st.photos_written;
+    doc["photos_skipped"] = st.photos_skipped;
+    doc["not_listed"] = st.not_listed;
+    JsonArray names = doc["not_listed_names"].to<JsonArray>();
+    char* rest = nullptr;
+    for (char* n = strtok_r(st.not_listed_names, "\n", &rest); n; n = strtok_r(nullptr, "\n", &rest)) {
+        names.add(n);
+    }
+    String out;
+    serializeJson(doc, out);
+    s_server.send(200, "application/json", out);
 }
 
 // The task owns the socket for its whole life, including the teardown: end()
@@ -468,6 +659,7 @@ void file_server_begin(void) {
         ESP_LOGE(TAG, "could not create the exit semaphore");
         return;
     }
+    class_update_init();
     // A restart right after a stop can still find the old task serving its last
     // request; it must be gone before this one binds the port again.
     if (!await_task_exit(TEARDOWN_WAIT_MS)) {
@@ -485,6 +677,9 @@ void file_server_begin(void) {
         s_server.on("/api/delete", HTTP_POST, handle_delete);
         s_server.on("/api/rename", HTTP_POST, handle_rename);
         s_server.on("/api/upload", HTTP_POST, handle_upload_done, handle_upload_data);
+        s_server.on("/update", HTTP_GET, handle_update_page);
+        s_server.on("/api/update", HTTP_POST, handle_update_done, handle_update_data);
+        s_server.on("/api/update/status", HTTP_GET, handle_update_status);
         s_server.onNotFound([]() { s_server.send(404, "text/plain", "not found"); });
         s_routes_registered = true;
     }

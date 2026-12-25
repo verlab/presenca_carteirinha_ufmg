@@ -27,8 +27,9 @@ the contract. No device connection, no backend, no internet.
   digits-only passwords) are mandatory, not just per-field checks.
 - **Never emit a path outside the authored whitelist** (`config.json`,
   `students/students.json`, `classes/<CODE>/class.json`,
-  `students/photos/<id>.jpg`). No `attendance/`, no `..`, no leading `/`. The
-  device rejects them; don't produce them.
+  `students/photos/<id>.jpg`; for a class update, `update.json` and the photos).
+  No `attendance/`, no `..`, no leading `/`. The device rejects them; don't produce
+  them.
 - **UID normalization must match the firmware** (`../../src/app/uid.cpp`:
   uppercase hex, separators stripped) or the builder's uniqueness check disagrees
   with the device.

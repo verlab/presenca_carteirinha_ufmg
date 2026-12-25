@@ -97,11 +97,11 @@ static void do_export_selected(void) {
     // tracks classes; export_write_csv drives the bar over that class's days.
     const int selected = count_selected();
     int n = 0;
+    char first_fail[112] = "";
     ui_progress_open("Exporting CSV");
     for (int i = 0; i < s_check_count; i++) {
         if (!s_checks[i] || !lv_obj_has_state(s_checks[i], LV_STATE_CHECKED)) continue;
         char ctx[64];
-        // ASCII only: the fonts cover 0x20-0x7F, so an em dash draws as a box.
         snprintf(ctx, sizeof(ctx), "Class %d of %d - %s", ++n, selected,
                  s_check_cls[i] ? s_check_cls[i]->code : "");
         ui_progress_context(ctx);
@@ -110,12 +110,18 @@ static void do_export_selected(void) {
             ok++;
             total += r.size_bytes;
         } else {
+            // Keep the first failure's class and reason: "2 failed" alone leaves
+            // the professor not knowing which class to retry, or why.
+            if (fail == 0) {
+                snprintf(first_fail, sizeof(first_fail), "%s: %s",
+                         s_check_cls[i] ? s_check_cls[i]->code : "?", r.message);
+            }
             fail++;
         }
     }
     ui_progress_close();
 
-    char msg[128];
+    char msg[192];
     bool good = (ok > 0 && fail == 0);
     if (good) {
         uint32_t kb100 = (total * 100 + 512) / 1024;
@@ -123,13 +129,15 @@ static void do_export_selected(void) {
                  LV_SYMBOL_OK "  Exported %d file(s) to " EXPORT_DIR " (%u.%02u kB)", ok,
                  (unsigned)(kb100 / 100), (unsigned)(kb100 % 100));
     } else if (ok > 0) {
-        snprintf(msg, sizeof(msg), "Exported %d, %d failed", ok, fail);
+        snprintf(msg, sizeof(msg), "Exported %d, %d failed - %s", ok, fail, first_fail);
     } else {
-        snprintf(msg, sizeof(msg), "Export failed");
+        snprintf(msg, sizeof(msg), "Export failed - %s", first_fail[0] ? first_fail : "no class");
     }
     lv_label_set_text(s_status, msg);
-    lv_obj_set_style_text_color(s_status, lv_color_hex(good ? THEME_SUCCESS : THEME_DANGER), 0);
-    ui_toast_show(good ? "Export complete" : msg, good);
+    lv_obj_set_style_text_color(s_status, lv_color_hex(good ? THEME_SUCCESS_TEXT : THEME_DANGER),
+                                0);
+    ui_toast_show(good ? "Export complete - files are in " EXPORT_DIR " on the SD card" : msg,
+                  good);
 
     build_list();  // refresh the "already exported" hints, clears the ticks
 }
@@ -235,7 +243,7 @@ static void add_class_card(const class_rec_t* cls) {
     ui_make_label(card, range, THEME_MUTED, &lv_font_montserrat_14);
 
     if (export_exists(cls)) {
-        ui_make_label(card, LV_SYMBOL_WARNING "  Already exported", THEME_WARNING,
+        ui_make_label(card, LV_SYMBOL_WARNING "  Already exported", THEME_WARNING_TEXT,
                       &lv_font_montserrat_14);
     }
 }
@@ -300,7 +308,7 @@ static lv_obj_t* create(void) {
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
     s_select_all = ui_make_button(bar, "Select all", &theme_style_btn_outline, select_all_cb,
                                   nullptr);
-    lv_obj_set_height(s_select_all, 40);  // compact, not the standard 72 px button
+    lv_obj_set_height(s_select_all, 56);  // compact, but still a comfortable target
     lv_obj_set_width(s_select_all, LV_SIZE_CONTENT);
     lv_obj_set_style_pad_hor(s_select_all, 18, 0);
 

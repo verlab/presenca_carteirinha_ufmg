@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 
+#include "app/pw_throttle.h"
 #include "app/auth.h"
 #include "app/session.h"
 #include "app/teacher.h"
@@ -107,65 +108,24 @@ void scr_idle_handle_scan(const char* uid_hex) {
     }
 }
 
-// ---- password throttle ----------------------------------------------------
-//
-// Passwords are digits-only and typed on a keypad that is always available, so
-// without a cost per guess the whole space is walkable by hand. After
-// PW_FREE_TRIES consecutive wrong ones the modal refuses to open for a doubling
-// interval, capped so a professor is never locked out for long.
-//
-// Only WRONG PASSWORDS count. A wrong *card* deliberately does not: students tap
-// their cards on the idle screen all the time, and letting that lock the keypad
-// would hand any passer-by a denial of service against the professor.
-static constexpr int PW_FREE_TRIES = 3;
-static constexpr uint32_t PW_BACKOFF_BASE_MS = 5000;    // after the 4th failure
-static constexpr uint32_t PW_BACKOFF_MAX_MS = 300000;   // 5 min ceiling
-
-static int s_pw_fails = 0;
-static uint32_t s_pw_locked_until = 0;  // lv_tick_get() timestamp
-
-// Whole seconds still to wait, 0 when the keypad is available.
-static uint32_t pw_lockout_remaining_s(void) {
-    if (s_pw_locked_until == 0) return 0;
-    // lv_tick_elaps handles the 32-bit tick wrap; a lock whose deadline has
-    // passed reads as elapsed >= 0 only while it is still in the future.
-    uint32_t now = lv_tick_get();
-    if ((int32_t)(s_pw_locked_until - now) <= 0) {
-        s_pw_locked_until = 0;
-        return 0;
-    }
-    return (s_pw_locked_until - now + 999) / 1000;
-}
-
-static void pw_note_failure(void) {
-    if (s_pw_fails < 32) s_pw_fails++;  // don't overflow the shift below
-    if (s_pw_fails <= PW_FREE_TRIES) return;
-    const int over = s_pw_fails - PW_FREE_TRIES - 1;  // 0 on the first locked try
-    uint32_t wait = PW_BACKOFF_BASE_MS;
-    for (int i = 0; i < over && wait < PW_BACKOFF_MAX_MS; i++) wait *= 2;
-    if (wait > PW_BACKOFF_MAX_MS) wait = PW_BACKOFF_MAX_MS;
-    s_pw_locked_until = lv_tick_get() + wait;
-}
-
-static void pw_reset_throttle(void) {
-    s_pw_fails = 0;
-    s_pw_locked_until = 0;
-}
-
 // ---- password modal -------------------------------------------------------
 
 static void pw_cancel_cb(lv_event_t*) { close_pw_modal(); }
 
 static void pw_ok_cb(lv_event_t*) {
     const char* txt = s_pw_ta ? lv_textarea_get_text(s_pw_ta) : "";
+    if (!txt[0]) {  // not a guess: must not count against the professor
+        beeper_error();
+        return;
+    }
     teacher_t who;
     if (auth_lookup_password(txt, &who)) {
         // Each password is unique, so it identifies the professor directly.
-        pw_reset_throttle();
+        pw_throttle_reset();
         enter_app(&who);  // closes the modal on the way
     } else {
         close_pw_modal();
-        pw_note_failure();
+        pw_throttle_note_failure(PW_GATE_IDLE, lv_tick_get());
         deny();
     }
 }
@@ -173,8 +133,9 @@ static void pw_ok_cb(lv_event_t*) {
 static void open_pw_modal(lv_event_t*) {
     if (s_pw_modal || config_get_status() != CONFIG_OK) return;
 
-    // Throttled: say how long, so it reads as a wait and not a broken button.
-    uint32_t wait_s = pw_lockout_remaining_s();
+    // Throttled (app/pw_throttle.h): say how long, so it reads as a wait and not a
+    // broken button.
+    uint32_t wait_s = pw_throttle_remaining_s(PW_GATE_IDLE, lv_tick_get());
     if (wait_s > 0) {
         char msg[64];
         snprintf(msg, sizeof(msg), LV_SYMBOL_WARNING "  Too many attempts - wait %us",
@@ -538,8 +499,9 @@ static lv_obj_t* create(void) {
     lv_obj_set_style_bg_color(s_pw_button, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_bg_opa(s_pw_button, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_pw_button, 10, 0);
-    lv_obj_set_style_pad_all(s_pw_button, 12, 0);
-    lv_obj_align(s_pw_button, LV_ALIGN_BOTTOM_MID, 0, -32);
+    lv_obj_set_style_pad_hor(s_pw_button, 20, 0);
+    lv_obj_set_style_pad_ver(s_pw_button, 22, 0);  // ~60 px tall: a real touch target
+    lv_obj_align(s_pw_button, LV_ALIGN_BOTTOM_MID, 0, -24);
     lv_obj_add_event_cb(s_pw_button, open_pw_modal, LV_EVENT_CLICKED, nullptr);
     ui_add_press_feedback(s_pw_button);
     lv_obj_t* pl = lv_label_create(s_pw_button);

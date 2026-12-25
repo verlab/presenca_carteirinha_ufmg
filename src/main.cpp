@@ -139,6 +139,8 @@ void loop() {
     while (event_bus_poll(&ev)) {
         app_dispatch(ev);
     }
+    session_service_poll();
+    wifi_extern_poll();
     lv_timer_handler();
     delay(5);
 }

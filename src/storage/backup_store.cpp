@@ -7,6 +7,7 @@
 
 #include "esp32-hal-log.h"
 #include "storage/sd_card.h"
+#include "storage/sd_write.h"
 
 static const char* TAG = "backup";
 
@@ -34,6 +35,8 @@ static bool copy_file(const char* src, const char* dst) {
     }
 
     uint8_t chunk[512];
+    const size_t size = in.size();
+    size_t copied = 0;
     bool ok = true;
     for (;;) {
         size_t n = in.readBytes((char*)chunk, sizeof(chunk));
@@ -42,7 +45,10 @@ static bool copy_file(const char* src, const char* dst) {
             ok = false;
             break;
         }
+        copied += n;
     }
+    // A read error ends the loop like an end of file does, so compare lengths.
+    ok = ok && copied == size && sd_write_confirm(out, copied);
     in.close();
     out.close();
     if (!ok) {

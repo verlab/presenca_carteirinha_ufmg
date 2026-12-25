@@ -11,6 +11,7 @@
 #include "app/event_bus.h"
 #include "mock_freertos.h"
 #include "mock_sd.h"
+#include "services/absence_service.h"
 #include "services/export_service.h"
 #include "services/roster_service.h"
 #include "storage/attendance_store.h"
@@ -145,6 +146,33 @@ static void test_export_preserves_open_session(void) {
     TEST_ASSERT_EQUAL_INT(1, attendance_present_count());
 }
 
+// The kiosk shows each student their absences as they check in: the count must
+// leave out the session that is open (they are arriving now) and must not touch
+// it - reopening it is what used to rewind timed arrivals.
+static void test_compute_freq_skips_a_date_and_keeps_the_session(void) {
+    const class_rec_t* cls = setup_data();
+    attendance_open(CLASS_DIR, "2026-02-01", 0);
+    attendance_set("202500002", true);  // only 002 has arrived so far today
+
+    int all[3] = {-1, -1, -1};
+    TEST_ASSERT_TRUE(export_compute_freq(cls, all, nullptr));
+    int past[3] = {-1, -1, -1};
+    TEST_ASSERT_TRUE(export_compute_freq(cls, past, "2026-02-01"));
+
+    // Without today: the same history test_write_csv_content checks.
+    TEST_ASSERT_EQUAL_INT(2, past[0]);
+    TEST_ASSERT_EQUAL_INT(1, past[1]);
+    TEST_ASSERT_EQUAL_INT(0, past[2]);
+    // With today: everyone but 002 gains one.
+    TEST_ASSERT_EQUAL_INT(3, all[0]);
+    TEST_ASSERT_EQUAL_INT(1, all[1]);
+    TEST_ASSERT_EQUAL_INT(1, all[2]);
+
+    TEST_ASSERT_TRUE(attendance_is_open());
+    TEST_ASSERT_EQUAL_STRING("2026-02-01", attendance_date());
+    TEST_ASSERT_EQUAL_INT(1, attendance_present_count());
+}
+
 // --- progress reporting ------------------------------------------------------
 //
 // Every session date is a whole-file read, so a class with a year of history
@@ -183,6 +211,46 @@ static void test_progress_counts_every_session_date(void) {
     TEST_ASSERT_EQUAL_STRING(m.start_date, s_ex.last_detail);  // oldest is folded last
 }
 
+// One past session cannot be read. Its absences are unknown, and a CSV without
+// them would look complete - so there is no CSV, and the message says which day.
+static void test_unreadable_session_fails_the_export(void) {
+    const class_rec_t* cls = setup_data();
+    char path[80];
+    export_path_for(cls, path, sizeof(path));
+    mocksd_set_unreadable("/classes/CS101-M1/attendance/2026-01-12.jsonl");
+
+    const export_result_t r = export_write_csv(cls, nullptr, nullptr);
+    TEST_ASSERT_FALSE(r.ok);
+    TEST_ASSERT_NOT_NULL(strstr(r.message, "2026-01-12"));
+    TEST_ASSERT_FALSE(mocksd_exists(path));
+
+    mocksd_set_unreadable(nullptr);
+    TEST_ASSERT_TRUE(export_write_csv(cls, nullptr, nullptr).ok);
+}
+
+// The kiosk's absence count, likewise: unknown is not a smaller number.
+static void test_unreadable_session_gives_no_absence_count(void) {
+    const class_rec_t* cls = setup_data();
+    int limit = 0;
+    absence_service_invalidate();
+    mocksd_set_unreadable("/classes/CS101-M1/attendance/2026-01-12.jsonl");
+    TEST_ASSERT_LESS_THAN_INT(0, get_absence_service(cls, "202500001", &limit));
+
+    mocksd_set_unreadable(nullptr);
+    absence_service_invalidate();
+    TEST_ASSERT_EQUAL_INT(2, get_absence_service(cls, "202500001", &limit));
+}
+
+// The card fills up while the CSV is being written.
+static void test_full_card_fails_the_export(void) {
+    const class_rec_t* cls = setup_data();
+    mocksd_set_card_full(true);
+    const export_result_t r = export_write_csv(cls, nullptr, nullptr);
+    mocksd_set_card_full(false);
+    TEST_ASSERT_FALSE(r.ok);
+    TEST_ASSERT_TRUE(r.message[0] != '\0');
+}
+
 int main(int, char**) {
     mock_freertos_set_delay_scale(1000);  // park roster_service's retry loop
     event_bus_init();
@@ -193,6 +261,10 @@ int main(int, char**) {
     RUN_TEST(test_write_csv_content);
     RUN_TEST(test_overwrite_replaces_not_appends);
     RUN_TEST(test_export_preserves_open_session);
+    RUN_TEST(test_compute_freq_skips_a_date_and_keeps_the_session);
     RUN_TEST(test_progress_counts_every_session_date);
+    RUN_TEST(test_unreadable_session_fails_the_export);
+    RUN_TEST(test_unreadable_session_gives_no_absence_count);
+    RUN_TEST(test_full_card_fails_the_export);
     return UNITY_END();
 }

@@ -1,8 +1,14 @@
 #pragma once
 
+#include <stddef.h>
+
 // Aspect-preserving "fit an image inside a box" arithmetic for the avatar
 // widgets (ui/components/student_photo). Pure integer math, no LVGL and no
 // hardware, so it lives in app/ and is covered by the native tests.
+
+// The largest avatar file the device will decode; a bigger one shows the
+// placeholder. Whoever writes an avatar checks it too, so that is said up front.
+constexpr size_t AVATAR_MAX_BYTES = 64 * 1024;
 
 // Fixed-point scale unit: 256 == 1:1, 128 == half size, 512 == double. Matches
 // LVGL's LV_SCALE_NONE, which student_photo.cpp static_asserts against — this

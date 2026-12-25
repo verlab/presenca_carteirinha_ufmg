@@ -44,12 +44,15 @@ bool ov02c10_camera::begin() {
         .device_address = OV02C10_ADDR,
         .scl_speed_hz = 100000,
     };
-    i2c_master_dev_handle_t dev = NULL;
-    if (i2c_master_bus_add_device(bus, &dev_cfg, &dev) != ESP_OK) {
-        ESP_LOGE(TAG, "failed to add I2C device 0x%02X", OV02C10_ADDR);
-        return false;
+    // begin() is retried after a failed start; add the device to the bus once.
+    if (_dev == NULL) {
+        i2c_master_dev_handle_t dev = NULL;
+        if (i2c_master_bus_add_device(bus, &dev_cfg, &dev) != ESP_OK) {
+            ESP_LOGE(TAG, "failed to add I2C device 0x%02X", OV02C10_ADDR);
+            return false;
+        }
+        _dev = dev;
     }
-    _dev = dev;
 
     int id_h = read_reg(OV02C10_REG_CHIP_ID_H);
     int id_l = read_reg(OV02C10_REG_CHIP_ID_L);

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "esp32-hal-log.h"
+#include "storage/sd_write.h"
 
 static const char* TAG = "batlog";
 
@@ -31,9 +32,9 @@ bool battery_log_append(uint32_t uptime_s, uint16_t mv, uint8_t pct) {
     bool ok = true;
     if (fresh) {
         size_t hn = strlen(LOG_HEADER);
-        ok = f.write((const uint8_t*)LOG_HEADER, hn) == hn;
+        ok = sd_write_all(f, (const uint8_t*)LOG_HEADER, hn);
     }
-    if (ok) ok = f.write((const uint8_t*)line, len) == (size_t)len;
+    if (ok) ok = sd_write_all(f, (const uint8_t*)line, (size_t)len);
     f.close();
 
     if (!ok) ESP_LOGE(TAG, "write to %s failed (card full?)", LOG_PATH);

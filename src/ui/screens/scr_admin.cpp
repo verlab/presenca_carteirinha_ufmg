@@ -25,9 +25,9 @@
 #include "ui/components/shell.h"
 #include "ui/components/toast.h"
 #include "ui/screen_manager.h"
+#include "ui/sign_out.h"
 #include "ui/theme/theme.h"
 #include "ui/ui.h"
-#include "ui/ui_state.h"
 #include "services/idle_service.h"
 
 static const char* TAG = "admin";
@@ -51,6 +51,8 @@ static lv_obj_t* s_rtc_modal = nullptr;
 static lv_obj_t* s_rtc_date = nullptr;
 static lv_obj_t* s_rtc_time = nullptr;
 static lv_timer_t* s_rtc_timer = nullptr;
+static lv_obj_t* s_rtc_label = nullptr;  // the clock line inside the RTC card
+static bool s_rtc_is_set = false;        // what the card was last built for
 
 // Debug wipe controls. Both buttons are destructive and hidden until the debug
 // toggle is on; the second one takes the whole card, not just the roster data.
@@ -86,8 +88,7 @@ static void import_btn_cb(lv_event_t*);
 static void revert_btn_cb(lv_event_t*);
 
 static void sign_out_cb(lv_event_t*) {
-    session_set(nullptr);
-    ui_state_set_user(nullptr);  // top bar back to the device name
+    if (ui_sign_out()) ui_toast_show("Signed out - the open session was closed", true);
     scr_mgr_show(SCREEN_IDLE, nullptr);
 }
 
@@ -234,7 +235,7 @@ static void build_security(void) {
     ui_make_label(card,
                   has ? "A password is set for your account."
                       : "No password set. Add one to log in without your card.",
-                  has ? THEME_SUCCESS : THEME_MUTED, &lv_font_montserrat_14);
+                  has ? THEME_SUCCESS_TEXT : THEME_MUTED, &lv_font_montserrat_14);
 
     lv_obj_t* btn = ui_make_button(card, has ? "Change password" : "Set password",
                                    &theme_style_btn_primary, change_pw_cb, nullptr);
@@ -316,7 +317,7 @@ static void build_rfid(void) {
     ui_make_label(card, "RFID card", THEME_PRIMARY, &lv_font_montserrat_20);
     if (has) {
         // Fingerprint, not the card id — see fill_profile().
-        ui_make_label(card, "A login card is bound to your account.", THEME_SUCCESS,
+        ui_make_label(card, "A login card is bound to your account.", THEME_SUCCESS_TEXT,
                       &lv_font_montserrat_14);
     } else {
         ui_make_label(card, "No card bound. Add one to log in by tapping instead of typing.",
@@ -364,10 +365,13 @@ static bool parse_rtc_date(const char* ds, int* y, int* mo, int* d) {
         return true;
     }
 
-    if (sscanf(ds, "%4d%2d%2d", &c, &b, &a) == 3 && valid_date_time(a, b, c, 0, 0)) {
-        *y = a;
+    // Day first (DDMMYYYY), the order people here write dates in. Never
+    // ambiguous with the form above: a year this accepts starts with "20", and
+    // read as a day-first date that would need a month of 24 or more.
+    if (sscanf(ds, "%2d%2d%4d", &a, &b, &c) == 3 && valid_date_time(c, b, a, 0, 0)) {
+        *y = c;
         *mo = b;
-        *d = c;
+        *d = a;
         return true;
     }
     return false;
@@ -379,7 +383,7 @@ static void rtc_save_cb(lv_event_t*) {
     int y, mo, d, h, mi;
     if (!parse_rtc_date(ds, &y, &mo, &d) || strlen(ts) != 4 ||
         sscanf(ts, "%2d%2d", &h, &mi) != 2 || !valid_date_time(y, mo, d, h, mi)) {
-        ui_toast_show("Invalid date/time", false);
+        ui_toast_show("Invalid - date as DDMMYYYY or YYYYMMDD, time as HHMM (24h)", false);
         return;
     }
 
@@ -412,7 +416,8 @@ static void open_rtc_modal(void) {
         snprintf(ts, sizeof(ts), "%02d%02d", now.hour, now.minute);
     }
 
-    s_rtc_date = keyboard_make_textarea(card, "Date (YYYYMMDD)", 8, LV_KEYBOARD_MODE_NUMBER);
+    s_rtc_date = keyboard_make_textarea(card, "Date (YYYYMMDD or DDMMYYYY)", 8,
+                                        LV_KEYBOARD_MODE_NUMBER);
     if (ds[0]) lv_textarea_set_text(s_rtc_date, ds);
     s_rtc_time = keyboard_make_textarea(card, "Time (HHMM, 24h)", 4, LV_KEYBOARD_MODE_NUMBER);
     if (ts[0]) lv_textarea_set_text(s_rtc_time, ts);
@@ -423,8 +428,16 @@ static void open_rtc_modal(void) {
 
 static void change_rtc_cb(lv_event_t*) { open_rtc_modal(); }
 
+// The clock line, "" when the RTC is not set.
+static void rtc_line(char* out, size_t cap) {
+    out[0] = '\0';
+    if (!set_rtc()) return;
+    rtc_time_t now = rtc_now();
+    snprintf(out, cap, "%04d-%02d-%02d  %02d:%02d", now.year, now.month, now.day, now.hour,
+             now.minute);
+}
+
 static void build_rtc(void) {
-    ESP_LOGI(TAG, "build_rtc: rtc_is_set=%d", set_rtc());
     lv_obj_clean(s_rtc);
     lv_obj_t* card = ui_make_card(s_rtc);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
@@ -432,23 +445,32 @@ static void build_rtc(void) {
     ui_make_label(card, "RTC", THEME_PRIMARY, &lv_font_montserrat_20);
 
     char line[48];
-    if (set_rtc()) {
-        rtc_time_t now = rtc_now();
-        snprintf(line, sizeof(line), "%04d-%02d-%02d  %02d:%02d", now.year, now.month, now.day,
-                 now.hour, now.minute);
-        ui_make_label(card, line, THEME_SUCCESS, &lv_font_montserrat_14);
-    } else {
-        ui_make_label(card, "Not set.",
-                      THEME_DANGER, &lv_font_montserrat_14);
-    }
+    rtc_line(line, sizeof(line));
+    s_rtc_is_set = line[0] != '\0';
+    s_rtc_label = ui_make_label(card, s_rtc_is_set ? line : "Not set.",
+                                s_rtc_is_set ? THEME_SUCCESS_TEXT : THEME_DANGER,
+                                &lv_font_montserrat_14);
 
-    lv_obj_t* btn = ui_make_button(card, set_rtc() ? "Adjust RTC" : "Set RTC",
+    lv_obj_t* btn = ui_make_button(card, s_rtc_is_set ? "Adjust RTC" : "Set RTC",
                                    &theme_style_btn_primary, change_rtc_cb, nullptr);
     lv_obj_set_width(btn, LV_PCT(100));
 }
 
+// Once a second, but it only retargets the label, and only when the text moved
+// on. Rebuilding the card here deleted the "Adjust RTC" button every second -
+// under the professor's finger, which cost the tap - to refresh a line that
+// changes once a minute.
 static void rtc_timer_cb(lv_timer_t*) {
-    if (s_rtc && !s_rtc_modal) build_rtc();
+    if (!s_rtc || s_rtc_modal) return;
+    char line[48];
+    rtc_line(line, sizeof(line));
+    if ((line[0] != '\0') != s_rtc_is_set || !s_rtc_label) {
+        build_rtc();  // set <-> not set: the button's wording changes too
+        return;
+    }
+    if (s_rtc_is_set && strcmp(lv_label_get_text(s_rtc_label), line) != 0) {
+        lv_label_set_text(s_rtc_label, line);
+    }
 }
 
 
@@ -579,8 +601,6 @@ static void do_wipe(void) {
         const class_rec_t* c = roster_class_at(i);
         if (!c) continue;
         char ctx[64];
-        // ASCII only: every font in the build covers 0x20-0x7F, so an em dash
-        // would draw as a box (see BACKLOG.md, accented characters).
         snprintf(ctx, sizeof(ctx), "Class %d of %d - %s", i + 1, classes, c->code);
         ui_progress_context(ctx);
         int f = 0;
@@ -784,6 +804,10 @@ static void build_debug(void) {
     lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     ui_make_label(row, "Enable debug tools", THEME_TEXT, &lv_font_montserrat_14);
     lv_obj_t* sw = lv_switch_create(row);
+    // The switch is only 30 px tall and its extended click area ends at this row's
+    // edge, so the row has to be as tall as the target.
+    lv_obj_set_style_pad_ver(row, 14, 0);
+    lv_obj_set_ext_click_area(sw, 14);
     lv_obj_add_event_cb(sw, debug_toggle_cb, LV_EVENT_VALUE_CHANGED, nullptr);
 
     s_wipe_btn = ui_make_button(card, LV_SYMBOL_TRASH "  Delete all cards & attendance",

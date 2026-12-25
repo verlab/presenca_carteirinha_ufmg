@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 
 // Domain types for the SD-card student/class data (see roster_service.h for
 // the on-card layout). Students live in one global registry keyed by
@@ -9,9 +10,8 @@
 
 constexpr int ROSTER_MAX_STUDENTS = 600;   // global registry cap (see the RAM note below)
 constexpr int ROSTER_MAX_CLASSES = 12;
-// Per-class roster cap. Raising this is not free: it widens class_rec_t (which
-// is held ROSTER_MAX_CLASSES times) AND attendance_store's present/tap-in sets,
-// all in internal RAM. See the RAM note below for the measured cost.
+// Per-class roster cap. Raising it widens class_rec_t and attendance_store's
+// present/tap-in sets. See the RAM note below.
 constexpr int ROSTER_MAX_CLASS_STUDENTS = 250;
 // A class can be co-taught. Mirrors CONFIG_MAX_TEACHERS (config_service.h) —
 // a class can't reference more professors than the device can hold. The
@@ -20,6 +20,7 @@ constexpr int ROSTER_MAX_CLASS_TEACHERS = 8;
 
 // A class can have many sessions per week. 
 constexpr int ROSTER_MAX_SESSIONS = 4;
+constexpr size_t ROSTER_CLASS_DIR_CAP = 24;  // class folder name, terminator included
 
 
 // Face-verify countdown bounds (seconds) for a class's photo check-in.
@@ -29,32 +30,48 @@ constexpr int FACE_VERIFY_SECONDS_DEFAULT = 15;
 // Timed attendance: minutes a student must wait before the confirming tap
 // counts. class.json's optional "min_attendance_min".
 constexpr int MIN_ATTENDANCE_MIN_DEFAULT = 45;
-// NOTE: these caps are paid for in INTERNAL RAM, the scarce pool
-// (docs/software/ARCHITECTURE.md §Memory budget). Measured with
-// `riscv32-esp-elf-nm --size-sort -S`:
+// What the caps cost. The two lists sized by them live in PSRAM, which is plentiful:
 //
 //   s_students[600]  55,200 B   600 * sizeof(student_t) (92 B)
-//   s_classes[12]    62,016 B   12 * sizeof(class_rec_t) (5,168 B)
-//   attendance_store 13,000 B   present + tap-in sets, sized by the class cap
+//   s_classes[12]    62,400 B   12 * sizeof(class_rec_t) (5,200 B)
 //
-// Each +1 on ROSTER_MAX_CLASS_STUDENTS costs 268 B: 216 B in s_classes (18 B per
-// class x 12, and roster_turma is 16 of those 18) plus 52 B in attendance_store.
-// The two raises so far, measured end to end:
-//
-//   100 -> 200   +26,808 B   static internal 134 KB -> 160 KB
-//   200 -> 250   +13,408 B   static internal 160 KB -> 174 KB (177,900 B)
-//
-// That is the budget the face-detection model check (128 KB free / 64 KB largest
-// block) and every sdmmc DMA transfer draw from, and 250 was taken WITHOUT first
-// moving the arrays to PSRAM as BACKLOG.md advises. Before raising this again,
-// take that lever (move s_students/s_classes to PSRAM at roster_service_start())
-// rather than spending more of the pool.
+// Only attendance_store's present and tap-in sets are in INTERNAL RAM, the scarce
+// pool (docs/software/ARCHITECTURE.md §Memory budget): 14,000 B, or 56 B for each
+// +1 on ROSTER_MAX_CLASS_STUDENTS.
 
 typedef struct {
     char id[20];        // university ID, the stable key
     char name[48];
     char rfid_uid[24];  // empty = card not matched yet (bound on first tap)
 } student_t;
+
+// A student id ends up inside a JSONL record (attendance_store) and in a folder
+// name (checkin_store: /students/checkins/<id>/), neither of which escapes it. So an id may not contain anything that would break a JSON
+// string or a FAT path component: control characters, '"', '\\', '/', the other
+// FAT-reserved characters, or be "." / "..". Nor anything outside ASCII, or ',',
+// which would split its row in the CSV export. Dashes, dots and spaces are fine.
+static inline bool roster_student_id_ok(const char* id) {
+    if (!id || !id[0]) return false;
+    if (id[0] == '.' && (id[1] == '\0' || (id[1] == '.' && id[2] == '\0'))) return false;
+    for (const char* p = id; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch >= 0x7F) return false;
+        switch (ch) {
+            case '"': case '\\': case '/': case ':': case '*': case '?': case '<': case '>':
+            case '|': case ',':
+                return false;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+// The same goes for a class folder's name, and it must fit class_rec_t::dir whole,
+// or it would name another folder.
+static inline bool roster_class_dir_ok(const char* dir) {
+    return roster_student_id_ok(dir) && strlen(dir) < ROSTER_CLASS_DIR_CAP;
+}
 
 typedef struct {
     int8_t weekday; // 0 = sunday, 1 = monday, ..., 6 = saturday
@@ -64,7 +81,7 @@ typedef struct {
 
 typedef struct {
     char code[24];           // e.g. "CS101-M1"
-    char dir[24];            // /classes/<dir>/ folder name (usually == code)
+    char dir[ROSTER_CLASS_DIR_CAP];  // /classes/<dir>/ folder name (usually == code)
     char name[48];
     char schedule[40];
     // Professors who teach this class — links to config.json's teachers. A class

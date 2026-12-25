@@ -142,6 +142,9 @@ void shell_set_back(shell_t* sh, lv_event_cb_t cb) {
     lv_obj_t* back = lv_button_create(sh->header);
     lv_obj_remove_style_all(back);
     lv_obj_set_size(back, 44, 44);
+    // Drawn at 44 px to fit the header, but it is the only way out of the
+    // detail screens: give the finger about 68 px.
+    lv_obj_set_ext_click_area(back, 12);
     lv_obj_set_style_radius(back, 10, 0);
     lv_obj_set_style_bg_color(back, lv_color_hex(THEME_ON_PRIMARY), 0);
     lv_obj_set_style_bg_opa(back, LV_OPA_20, 0);  // subtle on the gradient

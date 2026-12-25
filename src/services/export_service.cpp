@@ -6,10 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "esp_timer.h"
-
 #include "services/roster_service.h"
 #include "storage/attendance_store.h"
+#include "storage/sd_write.h"
 
 // Cap on session dates read per class (a class won't hold more than a school
 // year of daily sessions). The date list is heap-allocated to keep it off the
@@ -45,35 +44,41 @@ export_metrics_t export_metrics(const class_rec_t* cls) {
     return m;
 }
 
-// Snapshot/restore of the single global attendance session, so exporting (which
-// opens each historical date to tally absences) leaves any in-progress roll
-// call untouched.
-namespace {
-struct SessionSnapshot {
-    bool open;
-    char dir[24];
-    char date[12];
-};
-
-SessionSnapshot snapshot_session(void) {
-    SessionSnapshot s = {};
-    s.open = attendance_is_open();
-    snprintf(s.dir, sizeof(s.dir), "%s", attendance_dir());
-    snprintf(s.date, sizeof(s.date), "%s", attendance_date());
-    return s;
-}
-
-void restore_session(const SessionSnapshot& s) {
-    if (s.open) {
-        // Passing the real clock lets the fold resume any in-progress timed
-        // arrivals from their checkpoints, so an export mid-class no longer
-        // voids students who tapped in and are waiting out the threshold.
-        attendance_open(s.dir, s.date, esp_timer_get_time());
-    } else {
-        attendance_close();
+// Absences per roster slot over `days` dates, tallied read-only so an export or
+// a kiosk lookup mid-class never closes, reopens or re-folds the open session
+// (doing that used to rewind timed arrivals).
+// `skip_date` (optional) leaves one date out. Returns false when any date could
+// not be read: the numbers would then be short by whole days, silently, in a
+// file whose only use is deciding who failed for absence. `failed_date`
+// (optional, 12 bytes) says which one, "" when it was memory that ran out.
+static bool tally_freq(const class_rec_t* cls, char (*dates)[12], int days, int* freq,
+                       const char* skip_date, progress_cb_t cb, void* ctx, char* failed_date) {
+    if (failed_date) failed_date[0] = '\0';
+    int total = cls->roster_count;
+    const char** ids = (const char**)calloc(total > 0 ? total : 1, sizeof(const char*));
+    if (!ids) return false;
+    for (int j = 0; j < total; j++) {
+        const student_t* st = roster_student_at(cls->roster[j]);
+        ids[j] = st ? st->id : nullptr;
     }
+    for (int d = 0; d < days; d++) {
+        if (!skip_date || strcmp(dates[d], skip_date) != 0) {
+            if (!attendance_tally_absences(cls->dir, dates[d], ids, total, freq)) {
+                if (failed_date) snprintf(failed_date, 12, "%s", dates[d]);
+                free(ids);
+                return false;
+            }
+        }
+        // Each iteration reads a whole session file, so this is where the time
+        // goes and where the UI needs to see movement.
+        if (cb) {
+            progress_t p = {"Reading sessions", dates[d], d + 1, days};
+            cb(&p, ctx);
+        }
+    }
+    free(ids);
+    return true;
 }
-}  // namespace
 
 export_result_t export_write_csv(const class_rec_t* cls, progress_cb_t cb, void* ctx) {
     export_result_t r = {};
@@ -96,32 +101,26 @@ export_result_t export_write_csv(const class_rec_t* cls, progress_cb_t cb, void*
     int total = cls->roster_count;
 
     int* freq = (int*)calloc(total > 0 ? total : 1, sizeof(int));
-    if (!freq || !export_compute_freq(cls, freq)) {
-        free(freq);
+    if (!freq) {
+        free(dates);
         r.path[0] = '\0';
         snprintf(r.message, sizeof(r.message), "Out of memory");
         return r;
     }
 
-    SessionSnapshot saved = snapshot_session();
-    for (int d = 0; d < days; d++) {
-        // The clock only matters for resuming timed arrivals, which these
-        // historical folds discard again on the next open; the real time keeps
-        // the credit right if the exported date IS the open session's.
-        attendance_open(cls->dir, dates[d], esp_timer_get_time());
-        for (int j = 0; j < total; j++) {
-            const student_t* st = roster_student_at(cls->roster[j]);
-            if (st && !attendance_is_present(st->id)) freq[j]++;
-        }
-        // Each iteration re-reads a whole session file, so this is where the
-        // time goes and where the UI needs to see movement.
-        if (cb) {
-            progress_t p = {"Reading sessions", dates[d], d + 1, days};
-            cb(&p, ctx);
-        }
-    }
-    restore_session(saved);
+    char bad[12];
+    bool tallied = tally_freq(cls, dates, days, freq, nullptr, cb, ctx, bad);
     free(dates);
+    if (!tallied) {
+        free(freq);
+        r.path[0] = '\0';
+        if (bad[0]) {
+            snprintf(r.message, sizeof(r.message), "Could not read the session of %s", bad);
+        } else {
+            snprintf(r.message, sizeof(r.message), "Out of memory");
+        }
+        return r;
+    }
 
     // Build the CSV in a heap buffer (one write), then persist it.
     size_t cap = 32 + (size_t)(total + 1) * 40;
@@ -149,37 +148,29 @@ export_result_t export_write_csv(const class_rec_t* cls, progress_cb_t cb, void*
         snprintf(r.message, sizeof(r.message), "Could not write to SD card");
         return r;
     }
-    size_t written = f.write((const uint8_t*)buf, len);
+    const bool written = sd_write_all(f, (const uint8_t*)buf, len);
     f.close();
     free(buf);
 
-    if (written != len) {
+    if (!written) {
         r.path[0] = '\0';
-        snprintf(r.message, sizeof(r.message), "Write incomplete");
+        snprintf(r.message, sizeof(r.message), "Write incomplete - SD card full?");
         return r;
     }
     r.ok = true;
-    r.size_bytes = (uint32_t)written;
+    r.size_bytes = (uint32_t)len;
     snprintf(r.message, sizeof(r.message), "Exported");
     return r;
 }
 
 // fill the freq[] with the absences
-bool export_compute_freq(const class_rec_t* cls, int* freq) {
+bool export_compute_freq(const class_rec_t* cls, int* freq, const char* skip_date) {
     if (!cls || !freq) return false;
     char(*dates)[12] = (char(*)[12])malloc(MAX_DAYS * 12);
     if (!dates) return false;
     int days = attendance_list_dates(cls->dir, dates, MAX_DAYS);
     for (int j = 0; j < cls->roster_count; j++) freq[j] = 0;
-    SessionSnapshot saved = snapshot_session();
-    for (int d = 0; d < days; d++) {
-        attendance_open(cls->dir, dates[d], esp_timer_get_time());
-        for (int j = 0; j < cls->roster_count; j++) {
-            const student_t* st = roster_student_at(cls->roster[j]);
-            if (st && !attendance_is_present(st->id)) freq[j]++;
-        }
-    }
-    restore_session(saved);
+    bool ok = tally_freq(cls, dates, days, freq, skip_date, nullptr, nullptr, nullptr);
     free(dates);
-    return true;
+    return ok;
 }

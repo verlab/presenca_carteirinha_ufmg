@@ -242,6 +242,34 @@ static void test_name_allowed_predicate(void) {
     TEST_ASSERT_FALSE(ustar_name_allowed("students/photos/../x.jpg"));  // dotdot
 }
 
+// A class update and a full config are two kinds of archive: neither walk accepts
+// the other's files, and both refuse a path that leaves the tree.
+static void test_update_archive_has_its_own_names(void) {
+    static const struct {
+        const char* name;
+        bool update, config;
+    } CASES[] = {
+        {"update.json", true, false},
+        {"students/photos/2023-1.jpg", true, true},
+        {"config.json", false, true},
+        {"students/students.json", false, true},
+        {"classes/A/class.json", false, true},
+        {"students/photos/../x.jpg", false, false},
+        {"../update.json", false, false},
+        {"/update.json", false, false},
+        {"x/update.json", false, false},
+    };
+    for (const auto& c : CASES) {
+        TarBuf t;
+        t.add(c.name, "x");
+        t.end();
+        TEST_ASSERT_EQUAL_MESSAGE(c.update ? USTAR_OK : USTAR_ERR_NAME,
+                                  ustar_iterate_update(t.b, t.len, 0, nullptr, nullptr), c.name);
+        TEST_ASSERT_EQUAL_MESSAGE(c.config ? USTAR_OK : USTAR_ERR_NAME,
+                                  ustar_iterate(t.b, t.len, 0, nullptr, nullptr), c.name);
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_single_file);
@@ -258,5 +286,6 @@ int main(int, char**) {
     RUN_TEST(test_visitor_abort);
     RUN_TEST(test_null_visitor_validates_only);
     RUN_TEST(test_name_allowed_predicate);
+    RUN_TEST(test_update_archive_has_its_own_names);
     return UNITY_END();
 }

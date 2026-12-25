@@ -88,7 +88,20 @@ static bool IRAM_ATTR on_trans_finished(esp_cam_ctlr_handle_t handle, esp_cam_ct
     return hp == pdTRUE;
 }
 
+// Set once the whole pipeline is running. face_detection_start() calls
+// csi_pipeline_init() again on every retry after a failed camera start (most
+// often: the sensor did not answer), and without this each retry allocated two
+// more full-resolution frame buffers - about 8 MB of PSRAM a time.
+static bool s_up = false;
+
 bool csi_pipeline_init(uint16_t w, uint16_t h) {
+    if (s_up) return true;
+    if (s_cam != NULL) {
+        // A previous attempt got as far as creating the controller and then
+        // failed. It cannot be created twice; only a reboot clears this.
+        ESP_LOGE(TAG, "CSI controller left half-initialised by an earlier failure");
+        return false;
+    }
     // MIPI PHY rail (LDO channel 3, 2.5V). The DSI display init usually owns it
     // already; a failure here just means it is already powered.
     esp_ldo_channel_config_t ldo_cfg = {
@@ -100,9 +113,10 @@ bool csi_pipeline_init(uint16_t w, uint16_t h) {
         ESP_LOGI(TAG, "MIPI PHY LDO already powered (by display init)");
     }
 
-    s_frame_sem = xSemaphoreCreateBinary();
+    if (s_frame_sem == NULL) s_frame_sem = xSemaphoreCreateBinary();
     s_fb_len = (size_t)w * h * 2;  // RGB565
     for (int i = 0; i < 2; i++) {
+        if (s_buf[i] != NULL) continue;  // kept from an earlier attempt
         s_buf[i] = (uint8_t*)heap_caps_aligned_calloc(128, 1, s_fb_len, MALLOC_CAP_SPIRAM);
         if (s_buf[i] == NULL) {
             ESP_LOGE(TAG, "frame buffer alloc failed (%u bytes)", (unsigned)s_fb_len);
@@ -164,6 +178,7 @@ bool csi_pipeline_init(uint16_t w, uint16_t h) {
     CSI_TRY(esp_cam_ctlr_start(s_cam));
 
     ESP_LOGI(TAG, "CSI pipeline up: %ux%u RAW10(GBRG) -> RGB565, 2 lanes @810Mbps", w, h);
+    s_up = true;
     return true;
 }
 

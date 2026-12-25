@@ -10,6 +10,7 @@
 
 #include "app/credential.h"
 #include "app/event_bus.h"
+#include "app/text.h"
 #include "app/uid.h"
 #include "esp32-hal-log.h"
 #include "services/device_secret.h"
@@ -111,7 +112,7 @@ static config_status_t parse_config_file(const char* path, device_config_t* out,
             break;
         }
         teacher_t* dst = &parsed.teachers[parsed.teacher_count++];
-        snprintf(dst->name, sizeof(dst->name), "%s", (const char*)(t["name"] | ""));
+        text_copy(dst->name, sizeof(dst->name), t["name"] | "");
         snprintf(dst->email, sizeof(dst->email), "%s", (const char*)(t["email"] | ""));
         snprintf(dst->rfid_uid, sizeof(dst->rfid_uid), "%s", (const char*)(t["rfid_uid"] | ""));
         snprintf(dst->password, sizeof(dst->password), "%s", (const char*)(t["password"] | ""));
@@ -451,6 +452,20 @@ bool config_find_teacher_by_password(const char* password, teacher_t* out) {
     return found;
 }
 
+// Whether a config row is the signed-in professor (identified by email, else by
+// card). The account "Set up this device" creates has neither, so it can only be
+// the row that has neither as well - without that case it could never change its
+// own password or bind a card.
+//
+// That last case can match several rows, and then nothing says which one is
+// signed in: a caller that writes must refuse unless exactly one row matches.
+static bool teacher_matches(const char* row_email, const char* row_uid, const char* email,
+                            const char* rfid_uid) {
+    if (email && email[0]) return strcmp(row_email, email) == 0;
+    if (rfid_uid && rfid_uid[0]) return strcmp(row_uid, rfid_uid) == 0;
+    return row_email[0] == '\0' && row_uid[0] == '\0';
+}
+
 bool config_teacher_has_password(const char* email, const char* rfid_uid) {
     if (!s_lock) return false;
 
@@ -459,11 +474,8 @@ bool config_teacher_has_password(const char* email, const char* rfid_uid) {
     if (s_status == CONFIG_OK) {
         for (int i = 0; i < s_config.teacher_count; i++) {
             const teacher_t* c = &s_config.teachers[i];
-            bool match = (email && email[0])
-                             ? (strcmp(c->email, email) == 0)
-                             : (rfid_uid && rfid_uid[0] && strcmp(c->rfid_uid, rfid_uid) == 0);
-            if (match) {
-                has = c->password[0] != '\0';
+            if (teacher_matches(c->email, c->rfid_uid, email, rfid_uid) && c->password[0]) {
+                has = true;
                 break;
             }
         }
@@ -628,13 +640,14 @@ config_result_t config_set_password(const char* email, const char* rfid_uid,
 
     JsonArray teachers = doc["teachers"].as<JsonArray>();
     JsonObject me;
+    int matches = 0;
     for (JsonObject t : teachers) {
         const char* e = t["email"] | "";
         const char* u = t["rfid_uid"] | "";
-        bool match = (email && email[0]) ? (strcmp(e, email) == 0)
-                                         : (rfid_uid && rfid_uid[0] && strcmp(u, rfid_uid) == 0);
+        bool match = teacher_matches(e, u, email, rfid_uid);
         if (match) {
             me = t;
+            matches++;
             continue;
         }
         // Uniqueness: no other professor may already hold this password. Still
@@ -649,6 +662,11 @@ config_result_t config_set_password(const char* email, const char* rfid_uid,
     if (me.isNull()) {
         free(buf);
         return result(false, "Your account is not in config.json");
+    }
+    if (matches > 1) {
+        // Writing to either could change a colleague's account.
+        free(buf);
+        return result(false, "Several accounts match yours - give each an email in config.json");
     }
 
     me["password"] = hashed;
@@ -708,13 +726,14 @@ config_result_t config_set_rfid(const char* email, const char* rfid_uid, const c
 
     JsonArray teachers = doc["teachers"].as<JsonArray>();
     JsonObject me;
+    int matches = 0;
     for (JsonObject t : teachers) {
         const char* e = t["email"] | "";
         const char* u = t["rfid_uid"] | "";
-        bool match = (email && email[0]) ? (strcmp(e, email) == 0)
-                                         : (rfid_uid && rfid_uid[0] && strcmp(u, rfid_uid) == 0);
+        bool match = teacher_matches(e, u, email, rfid_uid);
         if (match) {
             me = t;
+            matches++;
             continue;
         }
         // Uniqueness: no other professor may already carry this card. Both sides
@@ -728,6 +747,11 @@ config_result_t config_set_rfid(const char* email, const char* rfid_uid, const c
     if (me.isNull()) {
         free(buf);
         return result(false, "Your account is not in config.json");
+    }
+    if (matches > 1) {
+        // Writing to either could change a colleague's account.
+        free(buf);
+        return result(false, "Several accounts match yours - give each an email in config.json");
     }
 
     me["rfid_uid"] = new_fp;

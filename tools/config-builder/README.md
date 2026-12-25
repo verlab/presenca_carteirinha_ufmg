@@ -53,6 +53,25 @@ milestone record and what is deliberately left out.
    the idle screen to create a first professor; see
    [`SD_CARD.md`](../../docs/software/SD_CARD.md#preparing-a-new-card).
 
+## Adding students to a class already in use
+Don't make a new `config.tar` for this: importing one replaces the student list and
+drops every bound card. Choose **Update a class** at the top of the page instead (or open
+it directly with `#update` at the end of the address):
+1. Choose the new Diário CSV, then the Moodle photo tar if there are new photos. For a
+   class with several turmas, choose all of their CSVs. No professor is needed.
+2. Click **Download update**. It makes `update-<CODE>.tar`, one per class; the class code
+   must be the one on the device.
+3. On the device, start the access point (WiFi File Editor), connect this computer to it
+   and open `http://192.168.4.1/update`. Choose the file; the page shows the result.
+
+This view starts empty and is not saved: it never mixes with the configuration kept in the
+browser. If that configuration is already up to date, **Prepare update** on its class card
+makes the same file.
+
+It adds the missing students and photos, and keeps cards, attendance and settings.
+Students who are no longer in the CSV are listed, never removed. The rules are in
+[`CONFIG_IMPORT.md`](../../docs/software/CONFIG_IMPORT.md) §8.
+
 ## Diário de Classe import
 The UFMG "Diário de Classe" export is a semicolon CSV with a header block
 (`PERIODO;ATIVIDADE;TURMA`) and a `N.;MATRICULA;NOME;PTS OBTIDOS` table. Import
@@ -87,9 +106,9 @@ editable inline per member.
 - **Run / host:** it's a static single-page app (no build, no backend). Serve it
   with `python3 -m http.server` for development or nginx for production — see
   [`DEPLOY.md`](DEPLOY.md).
-- **Test:** `node --test` (zero deps) — 135 cases across `uid`, `tarball`,
-  `untar`, `validate`, `model.color`, `diario`, `photomatch`, `persist`,
-  `checkin`, and the `schema-sync` drift guard. Run after every change (project
+- **Test:** `node --test` (zero deps) across `uid`, `tarball`, `untar`,
+  `validate`, `update`, `model.color`, `diario`, `photomatch`, `persist`, `checkin`,
+  and the `schema-sync` drift guard. Run after every change (project
   rule).
 - **Layout:** pure, DOM-free modules in `src/` (`uid.js`, `tarball.js`,
   `untar.js`, `model.js`, `validate.js`, `diario.js`, `photomatch.js`,

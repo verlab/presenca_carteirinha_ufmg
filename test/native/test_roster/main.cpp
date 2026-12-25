@@ -10,6 +10,7 @@
 #include <unity.h>
 
 #include "app/event_bus.h"
+#include "esp_heap_caps.h"
 #include "mock_freertos.h"
 #include "mock_sd.h"
 #include "services/config_service.h"
@@ -53,6 +54,48 @@ static void test_no_sd_card(void) {
     mocksd_set_begin_result(false);
     roster_service_start();
     TEST_ASSERT_EQUAL(ROSTER_NO_SD, roster_get_status());
+}
+
+// The lists are reserved by the first load that finds a card, so this has to be
+// that load. Without them nothing may be read or written, and a later load must
+// still be able to get them.
+static void test_no_memory_for_the_lists(void) {
+    mocksd_reset();
+    mocksd_add_file("/students/students.json", STUDENTS_JSON);
+    mocksd_add_file("/classes/CS101-M1/class.json", CLASS_CS101);
+    for (int succeed = 0; succeed <= 1; succeed++) {  // neither list, then only the first
+        g_mock_heap_caps_callocs_left = succeed;
+        roster_service_start();
+        TEST_ASSERT_EQUAL(ROSTER_BAD_STUDENTS, roster_get_status());
+        expect_error_contains("Not enough memory");
+        TEST_ASSERT_EQUAL_INT(0, roster_student_count());
+        TEST_ASSERT_EQUAL_INT(0, roster_class_count());
+        TEST_ASSERT_NULL(roster_student_at(0));
+        TEST_ASSERT_NULL(roster_class_at(0));
+        TEST_ASSERT_EQUAL_INT(-1, roster_class_index("CS101-M1"));
+        TEST_ASSERT_FALSE(roster_uid_belongs_to_student("04A31B2C", nullptr, 0));
+        TEST_ASSERT_FALSE(roster_class_add_new("CS101-M1", "9", "New", nullptr).ok);
+        roster_note_photo("2023-0142");
+        char msg[128];
+        TEST_ASSERT_FALSE(roster_validate_tree("", msg, sizeof(msg)));
+        TEST_ASSERT_NOT_NULL(strstr(msg, "Not enough memory"));
+    }
+    g_mock_heap_caps_callocs_left = -1;
+    roster_service_reload();
+    TEST_ASSERT_EQUAL(ROSTER_OK, roster_get_status());
+    TEST_ASSERT_EQUAL_INT(3, roster_student_count());
+    TEST_ASSERT_EQUAL_INT(1, roster_class_count());
+}
+
+// Screens hold on to these pointers across a reload.
+static void test_lists_never_move(void) {
+    const student_t* student = roster_student_at(0);
+    const class_rec_t* cls = roster_class_at(0);
+    TEST_ASSERT_NOT_NULL(student);
+    TEST_ASSERT_NOT_NULL(cls);
+    roster_service_reload();
+    TEST_ASSERT_EQUAL_PTR(student, roster_student_at(0));
+    TEST_ASSERT_EQUAL_PTR(cls, roster_class_at(0));
 }
 
 static void test_missing_students_file(void) {
@@ -686,6 +729,57 @@ static void test_legacy_scalar_teacher_email_still_loads(void) {
     TEST_ASSERT_TRUE(roster_class_matches_teacher(c, "legacy@x.edu"));
 }
 
+// The weekly schedule used to be parsed only inside the "teacher_emails" branch,
+// so a class with the legacy scalar never auto-opened and had no absence limit.
+static void test_sessions_load_with_either_teacher_field(void) {
+    static const char* const forms[] = {"\"teacher_email\": \"p@x.edu\"",
+                                        "\"teacher_emails\": [ \"p@x.edu\" ]"};
+    for (int i = 0; i < 2; i++) {
+        mocksd_reset();
+        mocksd_add_file("/students/students.json", STUDENTS_JSON);
+        char json[512];
+        snprintf(json, sizeof(json),
+                 "{ \"version\": 1, \"code\": \"CS101-M1\", \"name\": \"DS\", %s, "
+                 "\"sessions\": [ { \"weekday\": 2, \"start\": \"10:00\", \"end\": \"11:40\" }, "
+                 "{ \"weekday\": 4, \"start\": \"99:99\", \"end\": \"11:40\" } ], "
+                 "\"roster\": [ { \"id\": \"2023-0142\" } ] }",
+                 forms[i]);
+        mocksd_add_file("/classes/CS101-M1/class.json", json);
+        roster_service_start();
+        TEST_ASSERT_EQUAL(ROSTER_OK, roster_get_status());
+
+        const class_rec_t* c = roster_class_at(0);
+        TEST_ASSERT_EQUAL_INT(1, c->teacher_count);
+        // The out-of-range time is dropped, the valid session is kept.
+        TEST_ASSERT_EQUAL_INT(1, c->session_count);
+        TEST_ASSERT_EQUAL_INT(2, c->sessions[0].weekday);
+        TEST_ASSERT_EQUAL_INT(600, c->sessions[0].start_min);
+        TEST_ASSERT_EQUAL_INT(700, c->sessions[0].end_min);
+    }
+}
+
+// An id goes unescaped into JSONL records and into a folder name.
+static void test_student_id_with_unsafe_character_is_rejected(void) {
+    TEST_ASSERT_TRUE(roster_student_id_ok("2023-0142"));
+    TEST_ASSERT_TRUE(roster_student_id_ok("2023.0142 A"));
+    TEST_ASSERT_FALSE(roster_student_id_ok(""));
+    TEST_ASSERT_FALSE(roster_student_id_ok(".."));
+    TEST_ASSERT_FALSE(roster_student_id_ok("."));
+    TEST_ASSERT_FALSE(roster_student_id_ok("a/b"));
+    TEST_ASSERT_FALSE(roster_student_id_ok("a\"b"));
+    TEST_ASSERT_FALSE(roster_student_id_ok("a\\b"));
+    TEST_ASSERT_FALSE(roster_student_id_ok("a\nb"));
+    TEST_ASSERT_FALSE(roster_student_id_ok("a,b"));             // splits its CSV row
+    TEST_ASSERT_FALSE(roster_student_id_ok("jo\xC3\xA3o"));
+
+    mocksd_reset();
+    mocksd_add_file("/students/students.json",
+                    "{ \"students\": [ { \"id\": \"../x\", \"name\": \"A\" } ] }");
+    roster_service_start();
+    TEST_ASSERT_EQUAL(ROSTER_BAD_STUDENTS, roster_get_status());
+    expect_error_contains("not allowed");
+}
+
 // A class with no professor loads (the device only warns) but lists for nobody.
 static void test_class_without_teachers_loads_but_matches_nobody(void) {
     mocksd_reset();
@@ -954,11 +1048,60 @@ static void test_professor_card_is_still_refused_for_a_student(void) {
     TEST_ASSERT_TRUE(roster_enroll_existing("CS101-M1", s1, "BE:EF:00:02").ok);
 }
 
+// A class folder follows the same rule as a student id, and has to fit whole.
+static void test_class_folder_with_unsafe_name_is_rejected(void) {
+    TEST_ASSERT_TRUE(roster_class_dir_ok("2026_2-DCC219"));
+    TEST_ASSERT_TRUE(roster_class_dir_ok("12345678901234567890123"));    // 23
+    TEST_ASSERT_FALSE(roster_class_dir_ok("123456789012345678901234"));  // 24
+
+    const char* folders[] = {"C\xC3\xA1lculo", "DCC,219", "123456789012345678901234"};
+    for (const char* folder : folders) {
+        mocksd_reset();
+        mocksd_add_file("/students/students.json",
+                        "{ \"students\": [ { \"id\": \"1\", \"name\": \"A\" } ] }");
+        char path[80];
+        snprintf(path, sizeof(path), "/classes/%s/class.json", folder);
+        mocksd_add_file(path, "{ \"code\": \"X\", \"name\": \"X\", \"roster\": [] }");
+        roster_service_start();
+        TEST_ASSERT_EQUAL(ROSTER_OK, roster_get_status());  // skipped, not fatal
+        TEST_ASSERT_EQUAL_INT(0, roster_class_count());
+        TEST_ASSERT_EQUAL_INT(1, roster_skipped_class_count());
+        char why[128];
+        roster_get_skip_reason(why, sizeof(why));
+        TEST_ASSERT_NOT_NULL(strstr(why, "folder name"));
+    }
+}
+
+// The card may hold a name longer than the device keeps. Cut inside an accented
+// letter, it would put half a character into the CSV export.
+static void test_long_accented_names_are_cut_between_letters(void) {
+    mocksd_reset();
+    // 46 bytes, then a two-byte letter where the 48-byte field has room for one.
+    char longname[64] = "";
+    memset(longname, 'A', 46);
+    strcpy(longname + 46, "ÇÃO");
+    char students[256], cls[384];
+    snprintf(students, sizeof(students),
+             "{ \"students\": [ { \"id\": \"1\", \"name\": \"%s\" } ] }", longname);
+    snprintf(cls, sizeof(cls),
+             "{ \"code\": \"CS1\", \"name\": \"%s\", \"teacher_emails\": [\"h@x.edu\"],"
+             " \"roster\": [ { \"id\": \"1\", \"turma\": \"Turma-da-ManhÃ\" } ] }", longname);
+    mocksd_add_file("/students/students.json", students);
+    mocksd_add_file("/classes/CS1/class.json", cls);
+    roster_service_start();
+    TEST_ASSERT_EQUAL(ROSTER_OK, roster_get_status());
+    TEST_ASSERT_EQUAL(46, strlen(roster_student_at(0)->name));
+    TEST_ASSERT_EQUAL(46, strlen(roster_class_at(0)->name));
+    TEST_ASSERT_EQUAL_STRING("Turma-da-ManhÃ", roster_class_at(0)->roster_turma[0]);  // 15 bytes: fits
+}
+
 int main(int, char**) {
     mock_freertos_set_delay_scale(1000);
     event_bus_init();
     UNITY_BEGIN();
     RUN_TEST(test_no_sd_card);  // must stay first (mount latches)
+    RUN_TEST(test_no_memory_for_the_lists);  // must be the first load with a card
+    RUN_TEST(test_lists_never_move);         // uses what that one loaded
     RUN_TEST(test_missing_students_file);
     RUN_TEST(test_bad_students_json_syntax);
     RUN_TEST(test_student_missing_name);
@@ -969,6 +1112,8 @@ int main(int, char**) {
     RUN_TEST(test_class_student_twice_with_different_turmas);
     RUN_TEST(test_class_dir_without_class_json);
     RUN_TEST(test_no_classes_dir_is_ok);
+    RUN_TEST(test_sessions_load_with_either_teacher_field);
+    RUN_TEST(test_student_id_with_unsafe_character_is_rejected);
     RUN_TEST(test_valid_full_layout);
     RUN_TEST(test_accessors_expose_loaded_data);  // depends on the previous test
     RUN_TEST(test_teacher_filter);
@@ -1003,5 +1148,7 @@ int main(int, char**) {
     RUN_TEST(test_avatar_index_refreshes_on_reload);
     RUN_TEST(test_avatar_index_cleared_when_load_fails);
     RUN_TEST(test_avatar_index_survives_enroll_without_reload);
+    RUN_TEST(test_class_folder_with_unsafe_name_is_rejected);
+    RUN_TEST(test_long_accented_names_are_cut_between_letters);
     return UNITY_END();
 }

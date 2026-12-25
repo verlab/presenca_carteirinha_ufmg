@@ -40,6 +40,12 @@ typedef bool (*ustar_visitor_t)(const ustar_entry_t* entry, void* ctx);
 ustar_status_t ustar_iterate(const uint8_t* buf, size_t len, size_t max_bytes,
                              ustar_visitor_t visit, void* ctx);
 
+// The same walk for a class update (update.tar, CONFIG_IMPORT.md §8), whose only
+// allowed names are "update.json" and "students/photos/<id>.jpg". The two sets are
+// separate on purpose: a config.tar must not pass as an update, nor the reverse.
+ustar_status_t ustar_iterate_update(const uint8_t* buf, size_t len, size_t max_bytes,
+                                    ustar_visitor_t visit, void* ctx);
+
 // The §4 name predicate for a REGULAR FILE entry, exposed for reuse and tests.
 // True only for the three authored paths, with the path-safety checks applied.
 bool ustar_name_allowed(const char* name);

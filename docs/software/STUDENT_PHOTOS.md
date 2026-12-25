@@ -10,6 +10,10 @@ Student avatars go from a Moodle export to the device screen in three steps:
 3. **Import and display** — the device applies the avatars and shows them on
    every check-in.
 
+For a class already in use, step 2 ends in **Prepare update** instead: the same photos
+in a class update ([CONFIG_IMPORT.md](CONFIG_IMPORT.md) §8), which leaves the cards
+bound.
+
 Shipped and verified on device. The tar contract is
 [CONFIG_IMPORT.md](CONFIG_IMPORT.md); the on-card paths are in
 [SD_CARD.md](SD_CARD.md).

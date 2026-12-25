@@ -74,6 +74,10 @@ export function checkinMode(cls) {
 
 const HEX6 = /^[0-9a-fA-F]{6}$/;
 const DIGITS = /^[0-9]+$/;
+// A student id and a class code are folder names and JSONL and CSV fields on the
+// device, none of which escape them (roster_student_id_ok in include/app/roster.h):
+// printable ASCII, minus these.
+const DEVICE_NAME = /^[^\x00-\x1f\x7f-\uffff"\\/:*?<>|,]+$/;
 const H_MIN = /^([01]\d|2[0-3]):([0-5]\d)$/;  
 const YMD = /^\d{4}-\d{2}-\d{2}$/; 
 
@@ -90,6 +94,42 @@ export function validate(model) {
   validateClasses(classes, students, teachers, add);
 
   return errors;
+}
+
+// What would stop a class update (CONFIG_IMPORT.md §8): only this class's code, its
+// roster and the students on it. The rest of the model may be unfinished - the update
+// carries no professors, settings or cards.
+export function validateUpdate(model, cls) {
+  const errors = [];
+  const add = (scope, index, field, message) => errors.push({ scope, index, field, message });
+
+  const roster = Array.isArray(cls.roster) ? cls.roster : [];
+  const ids = new Set(roster.map((r) => (typeof r === 'string' ? r : str(r && r.id))));
+  const all = Array.isArray(model.students) ? model.students : [];
+  const at = all.map((s, i) => i).filter((i) => ids.has(str(all[i].id)));
+  const students = at.map((i) => ({ id: all[i].id, name: all[i].name }));
+
+  // A student error's index is into model.students, so the page can offer the field.
+  validateStudents(students, [], (scope, i, field, message) =>
+    add(scope, scope === 'student' ? at[i] : i, field, message));
+
+  // The device counts bytes, and refuses the whole update for one name over the limit
+  // (a config.tar only has it cut short).
+  const over = (s, max) => str(s).length <= max && new TextEncoder().encode(str(s)).length > max;
+  students.forEach((s, i) => {
+    if (over(s.name, LIMITS.STUDENT_NAME))
+      add('student', at[i], 'name', `student ${s.id}: name exceeds ${LIMITS.STUDENT_NAME} letters (accented ones count as two)`);
+  });
+  roster.forEach((r) => {
+    if (r && over(r.turma, LIMITS.ROSTER_TURMA))
+      add('class', 0, 'roster', `turma for ${r.id} exceeds ${LIMITS.ROSTER_TURMA} letters (accented ones count as two)`);
+  });
+
+  validateClasses([cls], students, [], add);
+  if (!roster.length) add('class', 0, 'roster', `${str(cls.code) || 'this class'} has no students`);
+
+  return errors.filter((e) =>
+    e.scope === 'student' || (e.scope === 'class' && (e.field === 'code' || e.field === 'roster')));
 }
 
 function str(v) {
@@ -185,6 +225,8 @@ function validateStudents(students, teachers, add) {
     if (!id) add('student', i, 'id', `student ${i + 1} has no id`);
     if (id.length > LIMITS.STUDENT_ID)
       add('student', i, 'id', `student ${id || i + 1}: id exceeds ${LIMITS.STUDENT_ID} characters`);
+    if (id && (!DEVICE_NAME.test(id) || id === '.' || id === '..'))
+      add('student', i, 'id', `student ${id}: id has a character that is not allowed (accents, comma, " \\ / : * ? < > |)`);
     if (!name) add('student', i, 'name', `student ${id || i + 1} has no name`);
     if (name.length > LIMITS.STUDENT_NAME)
       add('student', i, 'name', `student ${id || i + 1}: name exceeds ${LIMITS.STUDENT_NAME} characters`);
@@ -248,6 +290,8 @@ function validateClasses(classes, students, teachers, add) {
     // segment (contract §4 whitelist: no '/', no '..').
     if (code && (code.includes('/') || code.includes('\\') || code.includes('..') || code === '.'))
       add('class', i, 'code', `${who}: code is not a valid folder name (no '/', '\\' or '..')`);
+    else if (code && !DEVICE_NAME.test(code))
+      add('class', i, 'code', `${who}: code has a character that is not allowed (accents, comma, " : * ? < > |)`);
     if (code) {
       if (codeSeen.has(code)) add('class', i, 'code', `duplicate class code ${code}`);
       else codeSeen.set(code, i);

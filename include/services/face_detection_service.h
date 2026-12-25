@@ -58,7 +58,16 @@ void face_detection_stop(void);
 // must be at least that large) and up to `max_boxes` face boxes into `boxes`.
 // Returns the number of boxes copied, or -1 when no frame is available yet.
 // Thread-safe; call from the LVGL thread.
-int face_detection_snapshot(uint8_t* dst, face_box_t* boxes, int max_boxes);
+//
+// `frame_seq` (optional) receives the sequence number of the frame copied, read
+// under the same lock. The newest frame is kept across a pause or a camera
+// stall, so a caller that must not act on an old one (face verify) compares
+// this with face_detection_frame_count() taken when it started.
+int face_detection_snapshot(uint8_t* dst, face_box_t* boxes, int max_boxes,
+                            uint32_t* frame_seq = nullptr);
+
+// Frames processed since boot (the sequence number of the newest one).
+uint32_t face_detection_frame_count(void);
 
 // Latest human-readable status line ("model ready", "faces 2  infer 40ms", ...).
 void face_detection_status(char* out, size_t cap);

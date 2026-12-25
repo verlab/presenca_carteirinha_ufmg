@@ -88,6 +88,8 @@ tests against the mocks in `lib/hw_mocks/`). See [`test/README.md`](test/README.
 - **Student avatars** — imported photos shown on every check-in.
 - **CSV export** — per-class attendance to the SD card.
 - **Config import** — apply a `config.tar` with backup and rollback.
+- **Class update** — add new students and photos to a class in use by uploading an
+  `update.tar` to a page on the device; cards and attendance are kept.
 - **WiFi file manager** — a soft-AP serving a browser file manager for the card
   (list, edit, upload by drag-and-drop, rename, delete). Debug tool, no auth.
 - **Admin** — profile, SD usage, password, professor card binding, camera

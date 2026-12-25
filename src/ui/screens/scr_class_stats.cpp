@@ -88,7 +88,9 @@ static void build_stats(lv_obj_t* parent) {
             int present = attendance_present_for(s_cls->dir, dates[i]);
             pct_sum += (present * 100 + total / 2) / total;
         }
-        snprintf(line, sizeof(line), "Avg attendance %ld%% over %d session(s)", pct_sum / nd, nd);
+        // The list is capped, so say when this is the recent sessions only.
+        snprintf(line, sizeof(line), "Avg attendance %ld%% over %s%d session(s)", pct_sum / nd,
+                 nd == MAX_DATES ? "the last " : "", nd);
     } else {
         snprintf(line, sizeof(line), "No sessions recorded yet");
     }
@@ -163,7 +165,8 @@ static void build_settings(lv_obj_t* parent) {
     for (int i = 0; i < PALETTE_N; i++) {
         lv_obj_t* sw = lv_obj_create(row);
         lv_obj_remove_flag(sw, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_size(sw, 32, 32);
+        lv_obj_set_size(sw, 42, 42);  // eight of them plus gaps still fit the card
+        lv_obj_set_ext_click_area(sw, 4);  // with the 8 px gap: no dead zone between them
         lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(sw, lv_color_hex(PALETTE[i]), 0);
         lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, 0);
@@ -182,9 +185,13 @@ static void build_settings(lv_obj_t* parent) {
     lv_obj_set_flex_align(crow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_remove_flag(crow, LV_OBJ_FLAG_SCROLLABLE);
-    ui_label_fit(ui_make_label(crow, "Photo check-in (kiosk) Warn: beta-tested only", THEME_TEXT,
+    ui_label_fit(ui_make_label(crow, "Photo check-in in kiosk (beta)", THEME_TEXT,
                                &lv_font_montserrat_14));
     s_capture_sw = lv_switch_create(crow);
+    // The switch is only 30 px tall and its extended click area ends at this row's
+    // edge, so the row has to be as tall as the target.
+    lv_obj_set_style_pad_ver(crow, 14, 0);
+    lv_obj_set_ext_click_area(s_capture_sw, 14);
     if (s_cls->capture_photos) lv_obj_add_state(s_capture_sw, LV_STATE_CHECKED);
 
     ui_make_label(card, "Face-verify time (seconds)", THEME_TEXT, &lv_font_montserrat_14);
@@ -204,6 +211,8 @@ static void build_settings(lv_obj_t* parent) {
     ui_label_fit(ui_make_label(trow, "Timed attendance (tap to arrive, tap to confirm)", THEME_TEXT,
                                &lv_font_montserrat_14));
     s_timed_sw = lv_switch_create(trow);
+    lv_obj_set_style_pad_ver(trow, 14, 0);  // room for the switch's extended click area
+    lv_obj_set_ext_click_area(s_timed_sw, 14);
     if (s_cls->timed_attendance) lv_obj_add_state(s_timed_sw, LV_STATE_CHECKED);
 
     ui_make_label(card, "Minimum minutes present", THEME_TEXT, &lv_font_montserrat_14);
@@ -249,8 +258,8 @@ static void on_show(void* arg) {
 }
 
 static void on_hide(void) {
-    keyboard_set_visibility_cb(nullptr);  // never fire against a torn-down layout
-    keyboard_hide();
+    keyboard_hide();  // first, while the callback can still take the padding back
+    keyboard_set_visibility_cb(nullptr);  // then never fire against a torn-down layout
 }
 
 const screen_t scr_class_stats = {

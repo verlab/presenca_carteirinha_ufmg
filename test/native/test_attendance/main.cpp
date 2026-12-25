@@ -112,6 +112,76 @@ static void test_list_dates_newest_first(void) {
     TEST_ASSERT_EQUAL_INT(0, attendance_list_dates("NO-SUCH", dates, 8));
 }
 
+// With more sessions than the caller asks for, the NEWEST are returned - not
+// whichever the directory happens to list first. Sessions are written oldest
+// first here, which is the order a real semester (and FAT) produces.
+static void test_list_dates_keeps_the_newest_when_capped(void) {
+    mocksd_reset();
+    char date[12];
+    for (int d = 1; d <= 12; d++) {
+        snprintf(date, sizeof(date), "2026-08-%02d", d);
+        attendance_open(DIR, date, 0);
+        attendance_set("a", true);
+    }
+    attendance_close();
+
+    char dates[4][12];
+    TEST_ASSERT_EQUAL_INT(4, attendance_list_dates(DIR, dates, 4));
+    TEST_ASSERT_EQUAL_STRING("2026-08-12", dates[0]);
+    TEST_ASSERT_EQUAL_STRING("2026-08-11", dates[1]);
+    TEST_ASSERT_EQUAL_STRING("2026-08-10", dates[2]);
+    TEST_ASSERT_EQUAL_STRING("2026-08-09", dates[3]);
+}
+
+static void test_session_exists_follows_the_file(void) {
+    mocksd_reset();
+    TEST_ASSERT_FALSE(attendance_session_exists(DIR, "2026-07-16"));
+    attendance_open(DIR, "2026-07-16", 0);
+    // Opening writes nothing: the file appears with the first record.
+    TEST_ASSERT_FALSE(attendance_session_exists(DIR, "2026-07-16"));
+    attendance_set("a", true);
+    TEST_ASSERT_TRUE(attendance_session_exists(DIR, "2026-07-16"));
+    TEST_ASSERT_FALSE(attendance_session_exists(DIR, "2026-07-17"));
+}
+
+// The kiosk tallies absences on every check-in. Doing that by reopening each
+// past date rewound every timed arrival to its last checkpoint; the tally must
+// leave the open session - including arrivals in progress - exactly as it was.
+static void test_tally_absences_leaves_the_open_session_alone(void) {
+    mocksd_reset();
+    const long long MIN = 60000000LL;
+    attendance_open(DIR, "2026-07-14", 0);
+    attendance_set("a", true);
+    attendance_set("b", true);
+    attendance_close();
+
+    attendance_open(DIR, "2026-07-16", 0);
+    attendance_set("c", true);
+    attendance_tap("a", 0, 10);  // a arrives at t=0, threshold 10 min
+
+    const char* ids[] = {"a", "b", "c", nullptr};
+    int absences[4] = {0, 0, 0, 0};
+    TEST_ASSERT_TRUE(attendance_tally_absences(DIR, "2026-07-14", ids, 4, absences));
+    TEST_ASSERT_EQUAL_INT(0, absences[0]);
+    TEST_ASSERT_EQUAL_INT(0, absences[1]);
+    TEST_ASSERT_EQUAL_INT(1, absences[2]);  // c was not there on the 14th
+    TEST_ASSERT_EQUAL_INT(0, absences[3]);  // NULL id: skipped
+    // A date with no file: everybody was absent.
+    TEST_ASSERT_TRUE(attendance_tally_absences(DIR, "2026-07-15", ids, 3, absences));
+    TEST_ASSERT_EQUAL_INT(1, absences[0]);
+
+    // The open session did not move: same date, same present set, and a's
+    // arrival still counts from t=0 (4 minutes in, 6 to go - not rewound to 0).
+    TEST_ASSERT_TRUE(attendance_is_open());
+    TEST_ASSERT_EQUAL_STRING("2026-07-16", attendance_date());
+    TEST_ASSERT_EQUAL_INT(1, attendance_present_count());
+    TEST_ASSERT_TRUE(attendance_is_present("c"));
+    att_state_t st = attendance_tap_state("a", 4 * MIN, 10);
+    TEST_ASSERT_EQUAL(ATT_IN_PROGRESS, st.status);
+    TEST_ASSERT_EQUAL_INT(4, st.minutes);
+    TEST_ASSERT_EQUAL_INT(6, st.remaining);
+}
+
 static void test_present_for_does_not_disturb_open_session(void) {
     mocksd_reset();
     attendance_open(DIR, "2026-07-14", 0);
@@ -554,6 +624,74 @@ static void test_clear_reports_one_item_per_file(void) {
     TEST_ASSERT_EQUAL_INT(3, rec.last_done);
 }
 
+// --- files left in a bad state -----------------------------------------------
+
+// Power lost in the middle of a record. The next one must start a line of its
+// own: glued to the fragment, both would be lost.
+static void test_record_after_a_torn_line_is_kept(void) {
+    mocksd_reset();
+    const char* path = "/classes/CS101-M1/attendance/2026-08-01.jsonl";
+    mocksd_add_file(path, "{\"id\":\"2023-0142\",\"present\":true}\n{\"id\":\"2023-01");
+    attendance_open(DIR, "2026-08-01", 0);
+    TEST_ASSERT_TRUE(attendance_set("2023-0187", true));
+    TEST_ASSERT_TRUE(attendance_set("2023-0233", true));  // and only one newline is added
+    attendance_close();
+
+    TEST_ASSERT_TRUE(attendance_open(DIR, "2026-08-01", 0));
+    TEST_ASSERT_EQUAL_INT(3, attendance_present_count());
+    char buf[256];
+    read_file(path, buf, sizeof(buf));
+    TEST_ASSERT_NOT_NULL(strstr(buf, "{\"id\":\"2023-01\n{\"id\":\"2023-0187\""));
+    TEST_ASSERT_NULL(strstr(buf, "\n\n"));
+}
+
+// A failed write, then the card has room again. What follows is recorded.
+static void test_recording_resumes_after_a_failed_write(void) {
+    mocksd_reset();
+    attendance_open(DIR, "2026-08-02", 0);
+    attendance_set("2023-0142", true);
+    mocksd_set_card_full(true);
+    TEST_ASSERT_FALSE(attendance_set("2023-0187", true));
+    mocksd_set_card_full(false);
+    TEST_ASSERT_TRUE(attendance_set("2023-0233", true));
+    attendance_close();
+
+    attendance_open(DIR, "2026-08-02", 0);
+    TEST_ASSERT_TRUE(attendance_is_present("2023-0142"));
+    TEST_ASSERT_TRUE(attendance_is_present("2023-0233"));
+}
+
+// A checkpoint that did not reach the card is not a checkpoint: the minutes are
+// written again at the next tick, not counted as saved.
+static void test_failed_checkpoint_is_written_again(void) {
+    mocksd_reset();
+    attendance_open(DIR, "2026-08-03", 0);
+    attendance_tap("2023-0142", 0, 45);
+    attendance_tap("2023-0187", 0, 45);
+    mocksd_set_card_full(true);
+    TEST_ASSERT_EQUAL_INT(0, attendance_checkpoint(10 * MIN_US));
+    mocksd_set_card_full(false);
+    TEST_ASSERT_EQUAL_INT(2, attendance_checkpoint(10 * MIN_US));
+    TEST_ASSERT_EQUAL_INT(0, attendance_checkpoint(10 * MIN_US));  // now it is saved
+}
+
+// A session file that reads short must not pass for one with fewer presences.
+static void test_unreadable_session_is_an_error(void) {
+    mocksd_reset();
+    attendance_open(DIR, "2026-08-04", 0);
+    attendance_set("2023-0142", true);
+    attendance_set("2023-0187", true);
+    attendance_close();
+
+    mocksd_set_unreadable("/classes/CS101-M1/attendance/2026-08-04.jsonl");
+    const char* ids[] = {"2023-0142", "2023-0187"};
+    int absences[2] = {5, 5};
+    TEST_ASSERT_FALSE(attendance_tally_absences(DIR, "2026-08-04", ids, 2, absences));
+    TEST_ASSERT_EQUAL_INT(5, absences[0]);
+    TEST_ASSERT_EQUAL_INT(5, absences[1]);
+    TEST_ASSERT_FALSE(attendance_open(DIR, "2026-08-04", 0));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_fresh_session_is_empty);
@@ -562,6 +700,9 @@ int main(int, char**) {
     RUN_TEST(test_reopen_folds_persisted_state);
     RUN_TEST(test_sessions_are_separate_files);
     RUN_TEST(test_list_dates_newest_first);
+    RUN_TEST(test_list_dates_keeps_the_newest_when_capped);
+    RUN_TEST(test_session_exists_follows_the_file);
+    RUN_TEST(test_tally_absences_leaves_the_open_session_alone);
     RUN_TEST(test_present_for_does_not_disturb_open_session);
     RUN_TEST(test_clear_removes_all_sessions);
     RUN_TEST(test_timed_present_when_over_threshold);
@@ -586,5 +727,9 @@ int main(int, char**) {
     RUN_TEST(test_timed_tap_reports_write_failure);
     RUN_TEST(test_timed_tap_reports_success_when_written);
     RUN_TEST(test_clear_reports_one_item_per_file);
+    RUN_TEST(test_record_after_a_torn_line_is_kept);
+    RUN_TEST(test_recording_resumes_after_a_failed_write);
+    RUN_TEST(test_failed_checkpoint_is_written_again);
+    RUN_TEST(test_unreadable_session_is_an_error);
     return UNITY_END();
 }

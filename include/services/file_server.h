@@ -9,6 +9,9 @@
 // the UI sends only after a confirm). Full access, on purpose — this is a
 // debug tool. The tree walking lives in storage/sd_tree.h.
 //
+// It also serves /update, the page a professor uploads a class update to. That one
+// is received here and applied on the LVGL thread: see services/class_update.h.
+//
 // The server is synchronous, so it runs on its own FreeRTOS task ("fileserv")
 // instead of being pumped from the LVGL thread — a large upload or download
 // would otherwise freeze the UI for the whole transfer. Its SD access is

@@ -1,11 +1,11 @@
+#include "ui/screens/scr_wifi_editor.h"
 #include "ui/screens/scr_charging.h"
 
-#include "app/session.h"
 #include "lcd/st7701_lcd.h"
 #include "ui/screen_manager.h"
+#include "ui/sign_out.h"
 #include "ui/theme/theme.h"
 #include "ui/ui.h"
-#include "ui/ui_state.h"
 
 // How long the hint stays readable before the backlight goes dark. Long enough
 // to read "touch the screen to wake", short enough that the point of the mode
@@ -50,8 +50,10 @@ static lv_obj_t* create(void) {
 static void on_show(void*) {
     // Entering charging mode is walking away from the device: end the session
     // so waking lands on the locked idle gate, not an open admin panel.
-    session_set(nullptr);
-    ui_state_set_user(nullptr);
+    ui_sign_out();
+    // Signing out must never leave the unauthenticated file manager on air
+    // (it can be running in the background - see scr_wifi_editor).
+    scr_wifi_editor_stop_ap();
 
     // A card tap wakes too (no login - the capture is consumed by waking).
     ui_set_card_capture(wake_card_cb);

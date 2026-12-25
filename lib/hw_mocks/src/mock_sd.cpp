@@ -20,6 +20,8 @@ struct Store {
     bool begin_ok = true;
     bool mounted = false;
     bool card_full = false;
+    std::string full_only;   // card_full applies to paths starting with this
+    std::string unreadable;  // reads of this file end halfway
 };
 
 // Heap-allocated and intentionally never destroyed: detached mock tasks
@@ -71,6 +73,8 @@ void mocksd_reset(void) {
     s.begin_ok = true;
     s.mounted = false;
     s.card_full = false;
+    s.full_only.clear();
+    s.unreadable.clear();
 }
 
 void mocksd_set_begin_result(bool ok) {
@@ -79,10 +83,17 @@ void mocksd_set_begin_result(bool ok) {
     s.begin_ok = ok;
 }
 
-void mocksd_set_card_full(bool full) {
+void mocksd_set_card_full(bool full, const char* only) {
     Store& s = S();
     std::lock_guard<std::mutex> lk(s.m);
     s.card_full = full;
+    s.full_only = only ? only : "";
+}
+
+void mocksd_set_unreadable(const char* path) {
+    Store& s = S();
+    std::lock_guard<std::mutex> lk(s.m);
+    s.unreadable = path ? path : "";
 }
 
 void mocksd_add_file(const char* path, const char* contents) {
@@ -132,6 +143,7 @@ File File::make_file(const std::string& path, std::string content, bool writable
     f.path_ = path;
     f.name_ = basename_of(path);
     f.content_ = std::move(content);
+    f.size_ = f.content_.size();
     return f;
 }
 
@@ -163,11 +175,20 @@ size_t File::write(const uint8_t* buf, size_t len) {
     if (!valid_ || !writable_) return 0;
     Store& s = S();
     std::lock_guard<std::mutex> lk(s.m);
-    // A full card takes the bytes nowhere and reports a short write — the
-    // signal production code checks (w == len) to notice it ran out of room.
-    if (s.card_full) return 0;
+    // A full card takes the bytes nowhere and still reports success: the real
+    // write() only fills a stdio buffer, and what fails later is a flush whose
+    // result File drops. The file not growing is the only sign (storage/sd_write).
+    if (s.card_full && path_.compare(0, s.full_only.size(), s.full_only) == 0) return len;
     s.files[path_].append((const char*)buf, len);
     return len;
+}
+
+size_t File::size() const {
+    if (!writable_) return size_;
+    Store& s = S();
+    std::lock_guard<std::mutex> lk(s.m);
+    auto it = s.files.find(path_);
+    return it == s.files.end() ? 0 : it->second.size();
 }
 
 size_t File::write(uint8_t b) { return write(&b, 1); }
@@ -212,7 +233,9 @@ File MockSDMMC::open(const char* path, const char* mode, bool) {
     }
     auto it = s.files.find(path);
     if (it == s.files.end()) return File();
-    return File::make_file(path, it->second, false);
+    File f = File::make_file(path, it->second, false);
+    if (!s.unreadable.empty() && s.unreadable == path) f.content_.resize(f.content_.size() / 2);
+    return f;
 }
 
 bool MockSDMMC::mkdir(const char* path) {

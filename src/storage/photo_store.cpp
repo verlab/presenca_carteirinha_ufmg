@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "storage/sd_card.h"
+#include "storage/sd_write.h"
 
 #include "driver/jpeg_encode.h"
 #include "esp32-hal-log.h"
@@ -129,7 +130,7 @@ static bool save_jpeg() {
         ESP_LOGE(TAG, "open %s failed", name);
         return false;
     }
-    bool ok = f.write(s_jpg_out, jpg_size) == jpg_size;
+    bool ok = sd_write_all(f, s_jpg_out, jpg_size);
     f.close();
     if (!ok) {
         set_status("SD write failed");
@@ -196,7 +197,7 @@ static void save_bmp() {
         ESP_LOGE(TAG, "open %s failed", name);
         return;
     }
-    bool ok = f.write(hdr, sizeof(hdr)) == sizeof(hdr) && f.write(s_bgr, img_size) == img_size;
+    bool ok = sd_write_all(f, hdr, sizeof(hdr)) && sd_write_all(f, s_bgr, img_size);
     f.close();
 
     if (ok) {
@@ -308,7 +309,7 @@ bool photo_store_encode_to(const char* path, const uint8_t* rgb565, int w, int h
         ESP_LOGE(TAG, "checkin open %s failed", path);
         return false;
     }
-    bool ok = f.write(s_enc_out, jsz) == jsz;
+    bool ok = sd_write_all(f, s_enc_out, jsz);
     f.close();
     if (ok) ESP_LOGI(TAG, "saved checkin %s (%u bytes)", path, (unsigned)jsz);
     return ok;

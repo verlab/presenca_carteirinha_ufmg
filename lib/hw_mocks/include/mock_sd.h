@@ -7,10 +7,15 @@
 // tests use these helpers to seed card contents and inspect written files.
 void mocksd_reset(void);                    // empty card, begin() succeeds
 void mocksd_set_begin_result(bool ok);      // simulate missing/unreadable card
-// Simulate a full (or write-protected) card: opens still succeed, but every
-// File::write stores nothing and reports 0 bytes — the short write that
-// production code checks for. Cleared by mocksd_reset().
-void mocksd_set_card_full(bool full);
+// Simulate a full card the way the device sees one: opens and File::write still
+// report success, but nothing is stored, so the file does not grow - which is
+// what storage/sd_write checks. With `only`, just the paths starting with it fail.
+// Cleared by mocksd_reset().
+void mocksd_set_card_full(bool full, const char* only = nullptr);
+// Simulate a bad sector: reading this file ends halfway while its size is still
+// reported in full, which is all File gives a caller to go by. nullptr clears it,
+// and so does mocksd_reset().
+void mocksd_set_unreadable(const char* path);
 void mocksd_add_file(const char* path, const char* contents);  // + parent dirs
 void mocksd_add_dir(const char* path);
 bool mocksd_exists(const char* path);

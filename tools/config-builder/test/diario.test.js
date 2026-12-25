@@ -73,6 +73,12 @@ test('falls back to windows-1252 when bytes are not valid UTF-8', () => {
   assert.equal(d.students[0].name, 'OTÁVIO');
 });
 
+test('an accent stored apart from its letter is joined to it', () => {
+  const bytes = new TextEncoder().encode('N.;MATRICULA;NOME\n1;123;OTA\u0301VIO\n');
+  const d = parseDiario(decodeCsvBytes(bytes));
+  assert.equal(d.students[0].name, 'OT\u00C1VIO');
+});
+
 // --- applyDiario ----------------------------------------------------------
 test('applyDiario keys the class as <SEMESTER>-<ATIVIDADE> and tags roster entries', () => {
   const model = { teachers: [], students: [], classes: [] };

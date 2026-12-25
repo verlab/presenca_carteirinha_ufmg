@@ -11,13 +11,17 @@ Strict layering, events flow up. Only `ui/` includes `lvgl.h`.
 ```
 src/ui/        LVGL screens, components, theme
 src/app/       pure logic, no hardware: event_bus, auth, session, uid, ustar,
-               battery_curve, photo_fit, card_gate, class_stats, progress,
-               sha256, credential, device_prefs
+               battery_curve, photo_fit, card_gate, class_stats, text, progress,
+               sha256, credential, device_prefs, pw_throttle, session_guard,
+               wifi_attempt
 src/services/  own hardware + SD, run FreeRTOS tasks: config, roster, rfid,
-               battery, export, wifi_ap, file_server, face_detection, import
+               battery, export, absence, wifi_ap, wifi_extern, file_server,
+               face_detection, import, session (opens classes on schedule),
+               rtc, idle, class_update
 src/storage/   SD modules: sd_card (mount), atomic_file (crash-safe replace),
                attendance_store, photo_store, checkin_store, backup_store,
-               sd_tree, battery_log, device_prefs_store
+               sd_tree, battery_log, device_prefs_store,
+               sd_write (did it reach the card?)
 src/camera/    OV02C10 sensor, csi_pipeline, auto_exposure
 src/lcd/  src/touch/  src/rfid/  src/audio/     device drivers
 ```
@@ -38,6 +42,16 @@ something, it posts an event and the drain path writes it — that is why the
 battery drain log is written in `app_dispatch()` and not in the battery task
 that produces the sample.
 
+**A write that returns is not a write that worked.** Arduino's `File` buffers, and
+its `flush()` and `close()` drop the error, so on a full or pulled card every call
+reports success. Whatever must not be lost goes through `storage/sd_write`, which
+flushes and compares the size of the file.
+
+**WiFi events arrive on their own small task** (`arduino_events`). The callback in
+`services/wifi_extern` only sets flags; `wifi_extern_poll()`, called from `loop()`,
+does the rest on the LVGL thread - including finishing an attempt whose screen has
+been left.
+
 Three places knowingly break that rule and touch the card from their own task:
 `photo_store`'s writer task, the `config`/`roster` retry loops, and the HTTP
 file server. What keeps them safe is FatFs itself — the ESP-IDF build sets
@@ -48,7 +62,10 @@ be seen half-written. That is the reason the rule stands for everything else.
 
 The file server is the deliberate exception (`services/file_server`): it is a
 synchronous `WebServer`, so serving it from an LVGL timer froze the UI for the
-length of every transfer. It runs on its own `fileserv` task instead.
+length of every transfer. It runs on its own `fileserv` task instead. A class update
+uploaded to `/update` follows the rule again: that task only stores the archive and
+posts `APP_EVENT_CLASS_UPDATE`, and `services/class_update` applies it on the LVGL
+thread.
 
 By default the footer nav is locked while the AP is up, so the browser can only
 change the card while the professor watches one screen. The debug switch on
@@ -238,31 +255,32 @@ riscv32-esp-elf-nm --size-sort -S -td .pio/build/esp32p4/firmware.elf | tail   #
 |---|---|---|
 | LVGL heap (`LV_MEM_SIZE`) | 512 KB | **PSRAM** via `LV_MEM_POOL_ALLOC` |
 | LVGL draw buffers (2 × 480×800×2) | 1.5 MB | PSRAM |
-| `s_students` (600 × `student_t`) | 55,200 B | internal `.dram1.bss` |
-| `s_classes` (12 × `class_rec_t`) | 62,016 B | internal `.dram1.bss` |
-| `attendance_store` present + tap-in sets | 13,000 B | internal `.dram0.bss` |
-| everything else static | ~46 KB | internal `.dram0.bss` + `.data` |
-| **total static internal** | **177,976 B (174 KB)** | `.dram0.data` 13,876 + `.dram0.bss` 71,180 + `.dram1.bss` 92,920 |
+| `s_students` (600 × `student_t`) | 55,200 B | PSRAM, reserved by the first roster load |
+| `s_classes` (12 × `class_rec_t`) | 62,400 B | PSRAM, same |
+| `attendance_store` present + tap-in sets | 14,000 B | internal `.dram0.bss` |
+| everything else static | ~49 KB | internal `.dram0.bss` + `.data` |
+| **total static internal** | **64,440 B (63 KB)** | `.dram0.data` 13,976 + `.dram0.bss` 50,464 |
 | task stacks (loopTask 16 K, face_detect 16 K, fileserv 8 K, …) | ~68 KB | internal |
 | WiFi + ESP-Hosted, once started | tens of KB | internal, **never freed** |
 | face-detection task + loaded model, once the camera has been opened | 16 KB stack + model | internal, **never freed** (`face_detection_stop()` pauses, it does not tear down) |
 
-Figures above were re-taken after `ROSTER_MAX_CLASS_STUDENTS` went to 250 and the
-roster's authored-avatar index (76 B) was added; the two commands are there so
+The static figures above were re-taken on 2026-12-24; the two commands are there so
 they can be re-taken rather than trusted.
 
 Two rules that follow from this table: **prefer a transient heap allocation over
 a static buffer** for anything only some screens or a debug action need (`malloc`
 over 4 KB lands in PSRAM — `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096`), and
 **move big structs off task stacks onto the heap** rather than growing the stack.
+A big array that has to stay for good goes to PSRAM with `heap_caps_calloc()`, as
+the roster's two lists do. `EXT_RAM_BSS_ATTR` is not a shortcut: the Arduino core is
+built without static data in PSRAM, so it does nothing here.
 `attendance_clear()`, `attendance_present_for()` and `load_students()` all
 allocate their scratch this way; between them that is ~27 KB that used to sit in
 `.bss` or on the LVGL stack.
 
 LVGL's pool is the reason `LV_MEM_POOL_ALLOC` exists in `lv_conf.h`: left to
 itself LVGL declares it as a static array, which put 256 KB of the 768 KB out of
-reach and left too little for SD DMA once WiFi came up. Static internal use is
-160 KB with it in PSRAM, against ~416 KB before — and the pool has since been
+reach and left too little for SD DMA once WiFi came up. The pool has since been
 doubled to 512 KB, which costs PSRAM only (TLSF's control block lives inside the
 pool, and `FL_INDEX_MAX` sizes itself from `LV_MEM_SIZE`). `update_roll_call()`
 logs a line whenever the pool hits a new high-water mark, which is the number to
@@ -286,7 +304,7 @@ its copy. When a task is near its limit, prefer moving big structs to the heap
 over growing the stack — internal RAM is the scarce pool. `config_task` logs its
 own high-water mark once, which is how to size it rather than guess.
 
-**PSRAM — 32 MB**, comfortable. Draw buffers, the LVGL heap, camera preview
+**PSRAM — 32 MB**, comfortable. Draw buffers, the LVGL heap, the roster, camera preview
 buffers, decoded avatars (20 KB each). Nothing here has been close to the limit.
 
 ## LVGL gotchas

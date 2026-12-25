@@ -33,7 +33,9 @@ static void lowpower_mode(void) {
     if(s_idle) return;
     if(scr_mgr_current() == SCREEN_CHARGING) return; // nao entra no modo economico se estiver carregando
 
-    lcd_set_brightness(SCREEN_BRIGHTNESS);
+    // Never brighter than what the user chose: at a 10% setting, "low power"
+    // used to turn the backlight UP to 15%.
+    lcd_set_brightness(s_percent < SCREEN_BRIGHTNESS ? s_percent : SCREEN_BRIGHTNESS);
     s_idle = true;
     s_wake = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_wake);
@@ -44,17 +46,19 @@ static void lowpower_mode(void) {
 
 }
 
-static void check(lv_timer_t*) {
-    if (s_idle) return;
-
+uint32_t idle_elapsed_ms(void) {
     // overall display inactivity time
     uint32_t touch = lv_disp_get_inactive_time(nullptr);
     uint32_t card = lv_tick_elaps(s_lastcard);
 
     // take whichever was more recent: last touch or last card read
-    uint32_t min_time = touch < card ? touch : card;
+    return touch < card ? touch : card;
+}
 
-    if (min_time >= IDLE_TIMEOUT_MS) {
+static void check(lv_timer_t*) {
+    if (s_idle) return;
+
+    if (idle_elapsed_ms() >= IDLE_TIMEOUT_MS) {
         lowpower_mode();
     }
 }

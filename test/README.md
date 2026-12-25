@@ -21,25 +21,30 @@ native-only).
 
 ## Suites
 
-20 suites, 287 cases. This table is the only place those numbers are recorded —
+25 suites, 364 cases. This table is the only place those numbers are recorded —
 other docs link here rather than restating them.
 
 | Suite | Cases | Covers |
 |---|--:|---|
-| `native/test_roster` | 45 | `students.json` / `class.json` validation and the exact on-screen error messages; enroll; clear-uids; card-id fingerprinting; authored-avatar index |
-| `native/test_auth_config` | 34 | `config.json` parsing, UID→teacher lookup, password write + length floor, statuses, blank-card bootstrap, credential conversion + idempotency |
+| `native/test_roster` | 51 | `students.json` / `class.json` validation and the exact on-screen error messages; unsafe student ids and class folder names; weekly sessions with either professor field; enroll; clear-uids; card-id fingerprinting; authored-avatar index; no memory for the lists |
+| `native/test_auth_config` | 36 | `config.json` parsing, UID→teacher lookup, password write + length floor, statuses, blank-card bootstrap, credential conversion + idempotency, accounts with neither email nor card |
 | `native/test_sd_tree` | 19 | recursive delete, in-place rename, whole-card wipe sparing `config.json`, wipe progress |
-| `native/test_attendance` | 30 | session JSONL fold, date listing, timed (arrival + confirm) taps, arrival checkpoints + power-failure resume, write-failure reporting, wipe progress |
-| `native/test_ustar` | 14 | tar reading and the import path whitelist |
+| `native/test_attendance` | 37 | session JSONL fold, date listing (newest kept when capped), read-only absence tally, timed (arrival + confirm) taps, arrival checkpoints + power-failure resume, write-failure reporting and recovery, torn last line, unreadable session, wipe progress |
+| `native/test_ustar` | 15 | tar reading and the import path whitelist |
 | `native/test_atomic_file` | 12 | crash-safe file replacement: recovery from an interrupted write, full-card failure leaves the original |
 | `native/test_crypto` | 19 | SHA-256 / HMAC-SHA256 against FIPS 180-2 + RFC 4231 vectors; keyed UID and password fingerprints |
 | `native/test_core` | 14 | `uid_normalize`, login session, battery voltage→percent curve, charging threshold |
 | `native/test_device_prefs` | 15 | Admin brightness / beep volume: clamp, JSON, `/settings.json` load/save |
 | `native/test_photo_fit` | 11 | aspect-preserving avatar scale/size arithmetic |
 | `native/test_card_gate` | 16 | RFID tap decisions: confirm-before-accept, multi-card detection |
+| `native/test_pw_throttle` | 9 | wrong-password lockout, counted apart for the idle gate and the kiosk exit: free tries, doubling, cap, reset, decay, tick wrap; kiosk guesses never reach the idle gate |
+| `native/test_session_guard` | 5 | classes a professor closed today are not reopened by the schedule |
+| `native/test_wifi_attempt` | 7 | joining a WiFi network: success only on that network, when a refusal counts, timeout, failure wording, password wiped |
+| `native/test_text` | 16 | names with accents: search and roll-call order ignore them, long names are cut between letters, damaged text |
 | `native/test_class_stats` | 9 | turma breakdown shared by the class and stats screens |
-| `native/test_export` | 7 | CSV export: FREQ tallying, overwrite, session snapshot/restore, per-date progress |
+| `native/test_export` | 11 | CSV export: FREQ tallying, overwrite, open session left untouched, absence count with a skipped date, unreadable session and full card reported, per-date progress |
 | `native/test_import` | 10 | `config.tar` staging, validation, apply and rollback, stage-by-stage progress |
+| `native/test_class_update` | 20 | adding students and photos from an `update.tar`: what is kept, who is reported missing, turma changes, bad and mistaken archives refused whole, full card and repeat, open session, hand-over between the web server and the UI |
 | `native/test_photo` | 8 | photo capture pipeline: JPEG write, BMP fallback, file numbering, buffer resize between frames |
 | `native/test_battery_log` | 6 | drain-log CSV header and append behaviour |
 | `native/test_checkin` | 5 | check-in photo path and per-day counter |
@@ -55,9 +60,11 @@ headers at compile time — production sources are compiled **unmodified**:
 - **SD card** — `FS.h` / `SD_MMC.h` back onto an in-memory filesystem.
   Tests seed card contents with `mocksd_add_file("/config.json", "...")`,
   simulate a missing/unreadable card with `mocksd_set_begin_result(false)`,
-  simulate a full/write-protected one with `mocksd_set_card_full(true)` (opens
-  still succeed; every write reports 0 bytes, the short write production code
-  checks for), and inspect files the code wrote with `mocksd_read_file()`.
+  simulate a full one with `mocksd_set_card_full(true)` (opens and writes still
+  report success, as the buffered real ones do, but the file does not grow; an
+  optional path prefix limits it), simulate a bad sector with
+  `mocksd_set_unreadable(path)` (reads end halfway), and
+  inspect files the code wrote with `mocksd_read_file()`.
 - **RFID reader** — `mock_pn532_reader.cpp` implements
   `rfid/pn532_reader.h`; `mock_pn532_tap(uid, len)` "presents a card" by
   firing the same callback the real reader task uses.

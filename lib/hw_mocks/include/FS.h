@@ -18,16 +18,24 @@ class File {
     File() = default;
 
     explicit operator bool() const { return valid_; }
-    size_t size() const { return content_.size(); }
+    // Writable: what the card holds now, as the real one re-stats after a write.
+    size_t size() const;
     const char* name() const { return name_.c_str(); }
     bool isDirectory() const { return is_dir_; }
 
     // Readers (also satisfy ArduinoJson's custom-reader concept).
     int read();
     size_t readBytes(char* buf, size_t len);
+    // Absolute position for the next read, as on the real FS.
+    bool seek(size_t pos) {
+        if (!valid_ || pos > content_.size()) return false;
+        pos_ = pos;
+        return true;
+    }
 
     size_t write(const uint8_t* buf, size_t len);
     size_t write(uint8_t b);  // ArduinoJson serializer writes byte-by-byte
+    void flush() {}  // a full card loses the bytes here, and says nothing
     void close() {}
 
     File openNextFile();
@@ -37,12 +45,14 @@ class File {
     static File make_dir(const std::string& path, std::vector<std::string> children);
 
  private:
+    friend class MockSDMMC;
     bool valid_ = false;
     bool is_dir_ = false;
     bool writable_ = false;
     std::string path_;
     std::string name_;
     std::string content_;  // read snapshot taken at open()
+    size_t size_ = 0;      // of the file it was taken from
     size_t pos_ = 0;
     std::vector<std::string> children_;  // full paths, immediate children
     size_t child_cursor_ = 0;

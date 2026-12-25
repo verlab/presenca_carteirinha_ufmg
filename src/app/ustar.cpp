@@ -89,8 +89,14 @@ bool ustar_name_allowed(const char* name) {
     return path_is_safe(name) && is_whitelisted_file(name);
 }
 
-ustar_status_t ustar_iterate(const uint8_t* buf, size_t len, size_t max_bytes,
-                             ustar_visitor_t visit, void* ctx) {
+// A class update's paths (§8), and nothing else. Assumes path_is_safe passed.
+static bool is_update_file(const char* n) {
+    return strcmp(n, "update.json") == 0 || single_seg_file(n, "students/photos/", ".jpg");
+}
+
+static ustar_status_t iterate(const uint8_t* buf, size_t len, size_t max_bytes,
+                              bool (*file_allowed)(const char*), ustar_visitor_t visit,
+                              void* ctx) {
     if (max_bytes && len > max_bytes) return USTAR_ERR_TOO_BIG;
 
     for (size_t off = 0;;) {
@@ -115,11 +121,21 @@ ustar_status_t ustar_iterate(const uint8_t* buf, size_t len, size_t max_bytes,
 
         bool is_dir = (h[OFF_TYPEFLAG] == '5') || (k > 0 && name[k - 1] == '/');
         if (!is_dir) {
-            if (!is_whitelisted_file(name)) return USTAR_ERR_NAME;
+            if (!file_allowed(name)) return USTAR_ERR_NAME;
             ustar_entry_t e = {name, buf + data_off, (size_t)size};
             if (visit && !visit(&e, ctx)) return USTAR_ERR_ABORT;
         }
 
         off = data_off + padded;
     }
+}
+
+ustar_status_t ustar_iterate(const uint8_t* buf, size_t len, size_t max_bytes,
+                             ustar_visitor_t visit, void* ctx) {
+    return iterate(buf, len, max_bytes, is_whitelisted_file, visit, ctx);
+}
+
+ustar_status_t ustar_iterate_update(const uint8_t* buf, size_t len, size_t max_bytes,
+                                    ustar_visitor_t visit, void* ctx) {
+    return iterate(buf, len, max_bytes, is_update_file, visit, ctx);
 }

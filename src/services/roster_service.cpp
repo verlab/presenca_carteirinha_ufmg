@@ -11,8 +11,10 @@
 
 #include "app/credential.h"
 #include "app/event_bus.h"
+#include "app/text.h"
 #include "app/uid.h"
 #include "esp32-hal-log.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "services/device_secret.h"
 #include "freertos/FreeRTOS.h"
@@ -37,9 +39,13 @@ static SemaphoreHandle_t s_lock = nullptr;  // guards data + error string
 static roster_status_t s_status = ROSTER_NO_SD;
 static char s_error[128] = "";
 
-static student_t s_students[ROSTER_MAX_STUDENTS];
+// Arrays of ROSTER_MAX_STUDENTS and ROSTER_MAX_CLASSES in PSRAM: at 115 KB they
+// were most of the static internal RAM (docs/software/ARCHITECTURE.md §Memory
+// budget). Reserved by the first load and never freed or moved, because screens
+// keep pointers into them. Null until then, with both counts at 0.
+static student_t* s_students = nullptr;
 static int s_student_count = 0;
-static class_rec_t s_classes[ROSTER_MAX_CLASSES];
+static class_rec_t* s_classes = nullptr;
 static int s_class_count = 0;
 
 // One bit per REGISTRY SLOT (not per loaded student): "this student has an
@@ -149,7 +155,7 @@ int roster_class_photo_count(const class_rec_t* cls) {
 
 // Normalized-UID scratch, parallel to s_students, used only while parsing.
 // Deliberately NOT a static array: 600 * 32 B would be another 19 KB of the
-// internal pool that is already the scarce one (BACKLOG.md), and it is dead
+// internal pool that is already the scarce one (ARCHITECTURE.md), and it is dead
 // weight the instant the load finishes. Over 4 KB, so malloc lands it in PSRAM.
 typedef char uid_norm_t[32];
 
@@ -199,6 +205,11 @@ static roster_status_t load_students_into(const char* root, uid_norm_t* s_uid_no
             return fail(ROSTER_BAD_STUDENTS, "students.json: entry %d has no \"id\"",
                         s_student_count + 1);
         }
+        if (!roster_student_id_ok(id)) {
+            return fail(ROSTER_BAD_STUDENTS,
+                        "students.json: entry %d has an id with a character that is not allowed",
+                        s_student_count + 1);
+        }
         if (name[0] == '\0') {
             return fail(ROSTER_BAD_STUDENTS, "students.json: student %s has no \"name\"", id);
         }
@@ -208,7 +219,7 @@ static roster_status_t load_students_into(const char* root, uid_norm_t* s_uid_no
 
         student_t* dst = &s_students[s_student_count];
         snprintf(dst->id, sizeof(dst->id), "%s", id);
-        snprintf(dst->name, sizeof(dst->name), "%s", name);
+        text_copy(dst->name, sizeof(dst->name), name);
         snprintf(dst->rfid_uid, sizeof(dst->rfid_uid), "%s", uid);
 
         // One card belongs to exactly one student; catch copy-paste slips.
@@ -251,6 +262,12 @@ static roster_status_t load_one_class(const char* root, const char* dname) {
         return fail(ROSTER_BAD_CLASS, "more than %d classes in /classes", ROSTER_MAX_CLASSES);
     }
 
+    if (!roster_class_dir_ok(dname)) {
+        return fail(ROSTER_BAD_CLASS,
+                    "classes/%s: the folder name is too long or has a character that is not allowed",
+                    dname);
+    }
+
     char path[128];
     snprintf(path, sizeof(path), "%s%s/%s/class.json", root, CLASSES_DIR, dname);
     if (!SD_MMC.exists(path)) {
@@ -286,8 +303,8 @@ static roster_status_t load_one_class(const char* root, const char* dname) {
     }
     snprintf(c->code, sizeof(c->code), "%s", code);
     snprintf(c->dir, sizeof(c->dir), "%s", dname);
-    snprintf(c->name, sizeof(c->name), "%s", name);
-    snprintf(c->schedule, sizeof(c->schedule), "%s", (const char*)(doc["schedule"] | ""));
+    text_copy(c->name, sizeof(c->name), name);
+    text_copy(c->schedule, sizeof(c->schedule), doc["schedule"] | "");
     // Professors: "teacher_emails" is an array (a class may be co-taught). The
     // legacy scalar "teacher_email" is still accepted so cards written before
     // multi-professor support keep working — it becomes a single entry.
@@ -306,33 +323,6 @@ static roster_status_t load_one_class(const char* root, const char* dname) {
                      sizeof(c->teacher_emails[0]), "%s", em);
             c->teacher_count++;
         }
-    
-    c->session_count = 0;
-    JsonArray sessions = doc["sessions"].as<JsonArray>();
-    if (!sessions.isNull()) {
-        for(JsonVariant sv : sessions){
-            if(c->session_count >= ROSTER_MAX_SESSIONS) break;
-            int wd = sv["weekday"] | -1;
-            const char* start = sv["start"] | "";
-            const char* end = sv["end"] | "";
-            int start_h, start_m, end_h, end_m;
-
-            if( wd < 0 || wd > 6) continue;
-            if(sscanf(start, "%d:%d", &start_h, &start_m) != 2) continue;
-            if(sscanf(end, "%d:%d", &end_h, &end_m) != 2) continue;
-            
-            session_t* w = &c->sessions[c->session_count++];
-            w->weekday = (int8_t)wd;
-            w->start_min = (int16_t)(start_h * 60 + start_m);
-            w->end_min = (int16_t)(end_h * 60 + end_m);
-            }
-        }
-
-    const char* semester_start = doc["semester_start"] | "";
-    const char* semester_end = doc["semester_end"] | "";
-    c->total_classes = classes_persemester(semester_start, semester_end, c->schedule, c->sessions, c->session_count);
-
-        
     } else {
         const char* legacy = doc["teacher_email"] | "";
         if (legacy[0]) {
@@ -340,6 +330,43 @@ static roster_status_t load_one_class(const char* root, const char* dname) {
             c->teacher_count = 1;
         }
     }
+
+    // Weekly schedule and semester length. Parsed for every class, whichever
+    // form the professor field above took.
+    c->session_count = 0;
+    JsonArray sessions = doc["sessions"].as<JsonArray>();
+    if (!sessions.isNull()) {
+        for (JsonVariant sv : sessions) {
+            if (c->session_count >= ROSTER_MAX_SESSIONS) break;
+            int wd = sv["weekday"] | -1;
+            const char* start = sv["start"] | "";
+            const char* end = sv["end"] | "";
+            int start_h, start_m, end_h, end_m;
+
+            const bool ok = wd >= 0 && wd <= 6 &&
+                            sscanf(start, "%d:%d", &start_h, &start_m) == 2 &&
+                            sscanf(end, "%d:%d", &end_h, &end_m) == 2 &&
+                            start_h >= 0 && start_h <= 23 && start_m >= 0 && start_m <= 59 &&
+                            end_h >= 0 && end_h <= 23 && end_m >= 0 && end_m <= 59;
+            if (!ok) {
+                // Dropped, not fatal - but said: the class just never opens by itself.
+                ESP_LOGW(TAG, "classes/%s: session ignored (weekday %d, \"%s\" to \"%s\")", dname,
+                         wd, start, end);
+                continue;
+            }
+
+            session_t* w = &c->sessions[c->session_count++];
+            w->weekday = (int8_t)wd;
+            w->start_min = (int16_t)(start_h * 60 + start_m);
+            w->end_min = (int16_t)(end_h * 60 + end_m);
+        }
+    }
+
+    const char* semester_start = doc["semester_start"] | "";
+    const char* semester_end = doc["semester_end"] | "";
+    c->total_classes = classes_persemester(semester_start, semester_end, c->schedule, c->sessions,
+                                           c->session_count);
+
     if (c->teacher_count == 0) {
         ESP_LOGW(TAG, "classes/%s: no teacher_emails, class won't show under any teacher",
                  dname);
@@ -387,7 +414,7 @@ static roster_status_t load_one_class(const char* root, const char* dname) {
                                 dname, sid);
                 }
             }
-            snprintf(c->roster_turma[c->roster_count], sizeof(c->roster_turma[0]), "%s", turma);
+            text_copy(c->roster_turma[c->roster_count], sizeof(c->roster_turma[0]), turma);
             c->roster[c->roster_count++] = (int16_t)idx;
         }
     }
@@ -458,6 +485,18 @@ static roster_status_t load_classes(const char* root, bool strict) {
     return ROSTER_OK;
 }
 
+static bool reserve_lists(void) {
+    if (!s_students) {
+        s_students = (student_t*)heap_caps_calloc(ROSTER_MAX_STUDENTS, sizeof(student_t),
+                                                  MALLOC_CAP_SPIRAM);
+    }
+    if (!s_classes) {
+        s_classes = (class_rec_t*)heap_caps_calloc(ROSTER_MAX_CLASSES, sizeof(class_rec_t),
+                                                   MALLOC_CAP_SPIRAM);
+    }
+    return s_students && s_classes;
+}
+
 // Loads students + classes from a tree rooted at `root` ("" = the live SD root,
 // "/import_staging" = a staged import). Threading the prefix through lets
 // roster_validate_tree() reuse the exact loaders against a candidate tree.
@@ -468,6 +507,9 @@ static roster_status_t load_classes(const char* root, bool strict) {
 static roster_status_t load_all(const char* root, bool strict) {
     if (!sd_card_mount()) {
         return fail(ROSTER_NO_SD, "No SD card, or card not readable (FAT32 required)");
+    }
+    if (!reserve_lists()) {
+        return fail(ROSTER_BAD_STUDENTS, "Not enough memory for the student list");
     }
     s_skipped_classes = 0;
     s_skip_reason[0] = '\0';
@@ -842,6 +884,7 @@ static bool class_has_room(const class_rec_t* cls, int student_idx) {
 static const char* new_student_field_error(const char* id, const char* name, const char* turma) {
     if (!id || !id[0] || !name || !name[0]) return "Name and ID are required";
     if (strlen(id) >= sizeof(s_students[0].id)) return "ID too long (max 19)";
+    if (!roster_student_id_ok(id)) return "ID has a character that is not allowed";
     if (strlen(name) >= sizeof(s_students[0].name)) return "Name too long (max 47)";
     if (turma && strlen(turma) > 15) return "Turma too long (max 15)";  // per CONFIG_IMPORT.md 3.3
     return nullptr;
@@ -1015,6 +1058,186 @@ roster_result_t roster_class_add_new(const char* class_code, const char* id, con
     return r;
 }
 
+// --- class update --------------------------------------------------------------
+
+// Adds the rows the registry does not have to students.json, in one write.
+static bool persist_new_rows(const roster_row_t* rows, int count) {
+    JsonDocument doc;
+    if (!read_json_file(STUDENTS_PATH, doc)) return false;
+    JsonArray arr = doc["students"].as<JsonArray>();
+    if (arr.isNull()) return false;
+    for (int i = 0; i < count; i++) {
+        if (find_student(rows[i].id) >= 0) continue;
+        // The file may already hold one the registry does not know of (edited over
+        // the web since the last load). A second entry would make the next load
+        // refuse the whole file.
+        bool there = false;
+        for (JsonObject o : arr) {
+            if (strcmp(o["id"] | "", rows[i].id) == 0) {
+                there = true;
+                break;
+            }
+        }
+        if (there) continue;
+        JsonObject o = arr.add<JsonObject>();
+        o["id"] = rows[i].id;
+        o["name"] = rows[i].name;
+        o["rfid_uid"] = nullptr;  // binds on their first tap
+    }
+    return write_json_file(STUDENTS_PATH, doc);
+}
+
+// Brings the class.json roster in line with the rows, in one write.
+static bool persist_class_rows(const class_rec_t* cls, const roster_row_t* rows, int count) {
+    char path[128];
+    snprintf(path, sizeof(path), "%s/%s/class.json", CLASSES_DIR, cls->dir);
+    JsonDocument doc;
+    if (!read_json_file(path, doc)) return false;
+    JsonArray roster = doc["roster"].as<JsonArray>();
+    if (roster.isNull()) roster = doc["roster"].to<JsonArray>();
+    for (int i = 0; i < count; i++) {
+        const char* turma = rows[i].turma ? rows[i].turma : "";
+        bool there = false;
+        for (JsonVariant v : roster) {
+            const char* rid =
+                v.is<const char*>() ? v.as<const char*>() : (const char*)(v["id"] | "");
+            if (!rid || strcmp(rid, rows[i].id) != 0) continue;
+            there = true;
+            if (!turma[0]) break;
+            if (v.is<const char*>()) {  // a bare id has nowhere to put a turma
+                JsonObject o = v.to<JsonObject>();
+                o["id"] = rows[i].id;
+            }
+            v["turma"] = turma;
+            break;
+        }
+        if (there) continue;
+        JsonObject e = roster.add<JsonObject>();
+        e["id"] = rows[i].id;
+        if (turma[0]) e["turma"] = turma;
+    }
+    return write_json_file(path, doc);
+}
+
+static int class_slot(const class_rec_t* cls, int student_idx) {
+    for (int i = 0; i < cls->roster_count; i++) {
+        if (cls->roster[i] == student_idx) return i;
+    }
+    return -1;
+}
+
+static bool turma_differs(const class_rec_t* cls, int slot, const roster_row_t* row) {
+    return row->turma && row->turma[0] && strcmp(cls->roster_turma[slot], row->turma) != 0;
+}
+
+// Fills in who is in the class but not in the rows.
+static void find_not_listed(const class_rec_t* cls, const roster_row_t* rows, int count,
+                            roster_merge_t* m) {
+    bool any_turma = false;
+    for (int i = 0; i < count && !any_turma; i++) any_turma = rows[i].turma && rows[i].turma[0];
+    size_t used = 0;
+    for (int s = 0; s < cls->roster_count; s++) {
+        const student_t* st = &s_students[cls->roster[s]];
+        const char* turma = cls->roster_turma[s];
+        bool listed = false;
+        bool covered = !any_turma || !turma[0];  // could the update have listed them?
+        for (int i = 0; i < count && !listed; i++) {
+            listed = strcmp(rows[i].id, st->id) == 0;
+            covered = covered || strcmp(rows[i].turma ? rows[i].turma : "", turma) == 0;
+        }
+        if (listed || !covered) continue;
+        m->not_listed++;
+        const size_t len = strlen(st->name);
+        if (used + len + 2 > sizeof(m->not_listed_names)) continue;
+        if (used) m->not_listed_names[used++] = '\n';
+        memcpy(m->not_listed_names + used, st->name, len + 1);
+        used += len;
+    }
+}
+
+static roster_result_t merge_locked(const char* class_code, const roster_row_t* rows, int count,
+                                    roster_merge_t* m) {
+    if (s_status != ROSTER_OK) return make_result(false, "Student data not loaded");
+    const int ci = roster_class_index(class_code);
+    if (ci < 0) return make_result(false, "This device has no class %.23s", class_code);
+    class_rec_t* c = &s_classes[ci];
+
+    int added = 0, enrolled = 0, moved = 0;
+    for (int i = 0; i < count; i++) {
+        const char* err = new_student_field_error(rows[i].id, rows[i].name, rows[i].turma);
+        if (err) return make_result(false, "Student %d in the update: %s", i + 1, err);
+        for (int j = 0; j < i; j++) {
+            if (strcmp(rows[j].id, rows[i].id) == 0) {
+                return make_result(false, "Student %s is in the update twice", rows[i].id);
+            }
+        }
+        const int idx = find_student(rows[i].id);
+        const int slot = idx >= 0 ? class_slot(c, idx) : -1;
+        if (idx < 0) added++;
+        if (slot < 0) {
+            enrolled++;
+        } else if (turma_differs(c, slot, &rows[i])) {
+            moved++;
+        }
+    }
+    if (s_student_count + added > ROSTER_MAX_STUDENTS) {
+        return make_result(false, "Too many students for this device (max %d)",
+                           ROSTER_MAX_STUDENTS);
+    }
+    if (c->roster_count + enrolled > ROSTER_MAX_CLASS_STUDENTS) {
+        return make_result(false, "Too many students for one class (max %d)",
+                           ROSTER_MAX_CLASS_STUDENTS);
+    }
+
+    if (added) {
+        if (!persist_new_rows(rows, count)) {
+            return make_result(false, "Could not save students.json");
+        }
+        for (int i = 0; i < count; i++) {
+            if (find_student(rows[i].id) >= 0) continue;
+            student_t* st = &s_students[s_student_count++];
+            snprintf(st->id, sizeof(st->id), "%s", rows[i].id);
+            snprintf(st->name, sizeof(st->name), "%s", rows[i].name);
+            st->rfid_uid[0] = '\0';
+        }
+        m->added = added;
+    }
+    if (enrolled || moved) {
+        if (!persist_class_rows(c, rows, count)) {
+            return make_result(false, "Could not save class.json - send the update again");
+        }
+        for (int i = 0; i < count; i++) {
+            const int idx = find_student(rows[i].id);
+            const int slot = class_slot(c, idx);
+            if (slot < 0) {
+                ram_enroll(c, idx, rows[i].turma);
+            } else if (turma_differs(c, slot, &rows[i])) {
+                snprintf(c->roster_turma[slot], sizeof(c->roster_turma[0]), "%s", rows[i].turma);
+            }
+        }
+        m->enrolled = enrolled;
+        m->turma_changed = moved;
+    }
+    find_not_listed(c, rows, count, m);
+    return make_result(true, "Class %.23s updated", class_code);
+}
+
+roster_result_t roster_class_merge(const char* class_code, const roster_row_t* rows, int count,
+                                   roster_merge_t* out) {
+    memset(out, 0, sizeof(*out));
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    roster_result_t r = merge_locked(class_code, rows, count, out);
+    xSemaphoreGive(s_lock);
+    return r;
+}
+
+void roster_note_photo(const char* student_id) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const int idx = find_student(student_id);
+    if (idx >= 0) s_has_photo[idx / 8] |= (uint8_t)(1u << (idx % 8));
+    xSemaphoreGive(s_lock);
+}
+
 roster_result_t roster_clear_all_uids(void) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     roster_result_t r = {false, ""};
@@ -1094,8 +1317,8 @@ roster_result_t roster_class_update_settings(const char* class_code, const char*
             if (!write_json_file(path, doc)) {
                 r = make_result(false, "Could not save class.json");
             } else {
-                snprintf(c->name, sizeof(c->name), "%s", name);
-                snprintf(c->schedule, sizeof(c->schedule), "%s", schedule ? schedule : "");
+                text_copy(c->name, sizeof(c->name), name);
+                text_copy(c->schedule, sizeof(c->schedule), schedule);
                 c->color = color & 0xFFFFFF;
                 c->capture_photos = capture;
                 c->face_verify_seconds = (int16_t)face_verify_seconds;

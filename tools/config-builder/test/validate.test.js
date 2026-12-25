@@ -75,6 +75,18 @@ test('duplicate student id is rejected', () => {
   assert.ok(has(validate(m), `duplicate id ${m.students[0].id}`));
 });
 
+test('student id the device refuses is rejected', () => {
+  for (const id of ['2023,1', 'joão', 'a"b', 'a/b', 'a:b', '..', 'a\tb']) {
+    const m = clone(FIXTURE); m.students[0].id = id;
+    assert.ok(inScope(validate(m), 'student', 'id'), id);
+  }
+  const m = clone(FIXTURE);
+  const old = m.students[0].id;
+  m.students[0].id = '2023.0142 A-1_b';
+  m.classes.forEach((c) => { c.roster = c.roster.map((r) => (r === old ? m.students[0].id : r)); });
+  assert.ok(!inScope(validate(m), 'student', 'id'));
+});
+
 test('missing student name is rejected', () => {
   const m = clone(FIXTURE); m.students[0].name = '';
   assert.ok(inScope(validate(m), 'student', 'name'));
@@ -116,6 +128,13 @@ test('roster referencing an unknown student id is rejected', () => {
 test('duplicate class code is rejected', () => {
   const m = clone(FIXTURE); m.classes[1].code = m.classes[0].code;
   assert.ok(has(validate(m), 'duplicate class code'));
+});
+
+test('class code the device refuses as a folder name is rejected', () => {
+  for (const code of ['Cálculo', 'DCC,219', 'DCC:219', 'DCC/219', '..']) {
+    const m = clone(FIXTURE); m.classes[0].code = code;
+    assert.ok(inScope(validate(m), 'class', 'code'), code);
+  }
 });
 
 test('non-hex color is rejected', () => {

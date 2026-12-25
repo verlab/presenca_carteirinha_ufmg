@@ -15,6 +15,7 @@ typedef enum : uint8_t {
     APP_EVENT_CONFIG_STATE,  // payload: config
     APP_EVENT_ROSTER_STATE,  // payload: roster
     APP_EVENT_SESSION_OPENED, 
+    APP_EVENT_CLASS_UPDATE,  // no payload: an update.tar is waiting (services/class_update.h)
 } app_event_type_t;
 
 typedef struct {

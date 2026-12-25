@@ -82,13 +82,13 @@ src/lcd/  src/touch/  src/rfid/  src/audio/     device drivers
   `LV_OBJ_FLAG_IGNORE_LAYOUT` (they're otherwise laid out as flex children).
 - **Shared keyboard**: one instance on `layer_top` (`ui/components/keyboard.cpp`),
   reduced numeric map (digits + backspace + OK).
-- **On-screen strings are ASCII-only.** Every font in the build covers
-  `0x20-0x7F` plus a handful of FontAwesome glyphs, so an em dash, curly quote or
-  ellipsis in a label draws as a box. Use `-` and `...`. This applies to anything
-  that reaches a label — including a service's `result.message` or an `err`
-  buffer, which end up in a toast. `ESP_LOG*` and HTTP responses are exempt (the
-  serial console and the browser are not the device's fonts). Accented names from
-  a real roster hit the same wall — see BACKLOG.md.
+- **On-screen text can only use what the fonts have**: ASCII, Latin-1 (all
+  Portuguese accents), dashes, curly quotes, ellipsis and the `LV_SYMBOL_*` icons.
+  Anything else, such as an arrow or an emoji, draws as a box. This applies to
+  anything that reaches a label, including a service's `result.message`. To add a
+  character, see CUSTOM_FONT_GENERATION.md.
+- **Names are UTF-8: an accented letter is two bytes.** Use `app/text.h` to cut,
+  search or sort them, not `snprintf`, `tolower` or `strcasecmp`.
 - Watch the LVGL heap: `LV_MEM_SIZE` is 512 KB — allocated from PSRAM, so it
   costs no internal RAM — and `LV_USE_ASSERT_MALLOC=1` turns exhaustion into a
   **silent infinite loop** on the UI thread — a freeze, not a reboot. Prefer
@@ -97,7 +97,9 @@ src/lcd/  src/touch/  src/rfid/  src/audio/     device drivers
 - **Git-tracked, but the user commits manually** — never commit, push, or open
   PRs unless explicitly asked. Deletions are recoverable via git, but still
   confirm before removing files.
-- **No RTC** on the board — dates come from `lv_calendar`, not wall-clock time.
+- **The RTC is optional** (`services/rtc_service`, a DS1307): `set_rtc()` is false
+  when it is absent or was never set. Dates then come from `lv_calendar`, so
+  nothing may assume a wall-clock time exists.
 
 ## Working style
 

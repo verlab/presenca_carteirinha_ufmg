@@ -2,13 +2,33 @@
 
 This guide explains how to generate a custom LVGL font that merges standard English text (e.g., Montserrat) with custom icons (e.g., FontAwesome lock symbols).
 
+## 0. The text fonts (accented letters)
+
+Everything the device writes uses `lv_font_montserrat_14/16/20/32`. LVGL ships
+fonts with those names, but they stop at ASCII, so an accented name drew as boxes.
+The ones in `src/ui/assets/` replace them: same typeface and icons, plus Latin-1
+(every Portuguese letter, `º`, `ª`), dashes, curly quotes and the ellipsis. LVGL's
+own copies are switched off in `include/lv_conf.h`, so no screen code had to change.
+
+To rebuild them, for example to add a size or a character:
+
+```sh
+node tools/fonts/build_fonts.mjs
+```
+
+The script also sets each font's line height so that the accent on a capital fits
+inside the line. The converter's own value is taller, because of `Å`.
+
+The rest of this guide is about the `font_montserrat_custom_*` fonts, which add
+icons LVGL does not have.
+
 ## 1. Prerequisites (Get the Right Files)
 
 To avoid silent conversion errors, you must use clean, desktop-grade font files. 
 * **Text Font:** Download a standard `.ttf` like Montserrat from Google Fonts.
 * **Symbol Font:** the **Desktop Free** FontAwesome TTF. This repo vendors
   `docs/software/Font Awesome 7 Free-Solid-900.ttf`, which is what the shipped
-  fonts and the `lv_font_conv` command in the callout below were built from. 
+  icon fonts were built from.
   * *Important:* Extract the `.otf` or `.ttf` file. Do **not** use `.woff` or web-optimized files.
   * *Important:* Rename the symbol font file to something simple without spaces (e.g., `fa-solid.otf`).
 
@@ -25,34 +45,8 @@ To avoid silent conversion errors, you must use clean, desktop-grade font files.
 2. In the **Range** input box, type exactly: `0x20-0x7F`
    *(This ensures all standard letters, numbers, and punctuation are generated).*
 
-> ### ⚠️ Known gap: no accented characters (open issue)
->
-> `0x20-0x7F` is **ASCII only**. It does not include the Latin-1 Supplement
-> (`0xC0-0xFF`), where the accented Portuguese characters live — `á é í ó ú ã õ
-> ç Á É Ç …`. The stock LVGL `lv_font_montserrat_*` fonts have the same limit
-> (`range_start = 32, range_length = 95`).
->
-> **Consequence:** any accented text renders as blanks/boxes on the device. This
-> affects **student names imported from the Diário CSV** (the importer decodes
-> accents correctly, but the font cannot draw them) and is why the About screen
-> ships ASCII-only copy ("Hector Azpurua", "Avancados em Robotica").
->
-> **Fix:** regenerate all three sizes with the range `0x20-0x7F, 0xC0-0xFF`,
-> keeping the same FontAwesome merge (see §4 — the glyphs currently in use are
-> `U+E595`, `U+F023`, `U+F09C`, `U+F2C2`). Then switch the UI from
-> `lv_font_montserrat_*` to `font_montserrat_custom_*` and set
-> `LV_FONT_MONTSERRAT_14/20/32` to `0` in `include/lv_conf.h` — dropping the
-> now-unused built-ins reclaims more flash than the extra glyphs cost.
->
-> A CLI alternative to the web converter:
-> ```sh
-> npx lv_font_conv --font Montserrat-Regular.ttf \
->   --range 0x20-0x7F --range 0xC0-0xFF \
->   --font "Font Awesome 7 Free-Solid-900.ttf" \
->   --range 0xE595,0xF023,0xF09C,0xF2C2 \
->   --size 14 --bpp 2 --format lvgl --no-compress \
->   -o src/ui/assets/font_montserrat_custom_14.c
-> ```
+*(ASCII is enough here: these fonts are for icons, and anything they lack falls
+back to the text fonts above.)*
 
 ## 4. Setup Font 2 (Custom Symbols)
 

@@ -6,39 +6,6 @@ stale status.
 
 ## Correctness / stability
 
-**Accented characters do not render.** Every font in the build covers `0x20-0x7F`
-only — both the stock `lv_font_montserrat_*` and the custom
-`font_montserrat_custom_*`. Latin-1 Supplement (`0xC0-0xFF`) is missing, so
-accented Portuguese names imported from a Diário CSV draw as blanks or boxes. The
-importer decodes them correctly; the font cannot draw them. Read straight off the
-glyph tables (`range_start = 32, range_length = 95`), not inferred — it has gone
-unnoticed because the sample rosters are ASCII-only. The fix and a ready-to-run
-`lv_font_conv` command are in the "Known gap" callout of
-[CUSTOM_FONT_GENERATION.md](CUSTOM_FONT_GENERATION.md).
-
-**Internal RAM is still the constrained pool, and the roster caps now dominate
-it.** Moving the LVGL heap to PSRAM returned 255 KB, and moving
-`attendance_clear`/`attendance_present_for`/`load_students` scratch off `.bss`
-returned another 8 KB — but raising `ROSTER_MAX_CLASS_STUDENTS` to 200 spent
-26,808 B and the follow-up raise to 250 spent 13,408 B more, so static internal is
-up to 174 KB. Of that, **114 KB** is `s_students` (55,200 B) and `s_classes`
-(62,016 B): fixed-size arrays holding the 600-student / 12-class / 250-per-class
-caps regardless of what the card actually contains.
-
-Two levers, in order of value:
-- **Move `s_students`/`s_classes` to PSRAM** at `roster_service_start()`. Returns
-  ~114 KB and removes the coupling between "how many students can we hold" and
-  "is there room for the face model". This is the one to take before raising any
-  cap again — the 250 raise was taken without it, so the margin over the face
-  model's 128 KB-free check is now smaller than when that threshold was picked.
-- **`class_rec_t::roster_turma[250][16]` is 4,000 B of the 5,168 B per class**
-  — 48 KB across 12 classes for a tag ARCHITECTURE.md describes as
-  "display/statistics only". Storing turmas as indices into a small per-class
-  string table, or dropping the in-RAM copy entirely, would reclaim most of it.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) §Memory budget for what the pool is spent
-on and how to measure it.
-
 **The face-model memory thresholds are set by argument, not measurement.**
 `MIN_INTERNAL_FREE` (128 KB) and `MIN_INTERNAL_BLOCK` (64 KB) in
 `face_detection_service` were chosen as a comfortable margin over the one
@@ -102,6 +69,10 @@ roll call, history, enroll and the feedback overlay. Splitting the enroll flow o
 is the obvious first cut.
 
 ## UX
+
+**U5 — the on-screen keyboard has no accents.** Accented names display, sort and
+can be found by typing the plain letters, but a student or class added on the
+device can only be typed without accents.
 
 **U3 — the "Export Selected" button scrolls with the list** instead of staying
 pinned, so with many classes it can be off-screen when you want it.

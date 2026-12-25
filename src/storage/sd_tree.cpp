@@ -58,8 +58,9 @@ bool sd_tree_is_dir(const char* path) {
 // across a removal — which is the part that is actually unsafe.
 //
 // Names, not full paths, and a modest batch, because this buffer is per
-// recursion level: CHILD_BATCH * MAX_NAME * MAX_DEPTH is the worst-case stack
-// (12 * 64 * 8 ≈ 6 KB) and this runs on the 16 KB LVGL thread.
+// recursion level: CHILD_BATCH * MAX_NAME * MAX_DEPTH is the worst case
+// (12 * 64 * 8 ≈ 6 KB). It is heap-allocated per level (see remove_tree): the
+// caller is the file server's 8 KB task, not the 16 KB LVGL thread.
 static constexpr int CHILD_BATCH = 12;
 
 // Up to CHILD_BATCH child names of `dir`; returns how many were filled. The
@@ -123,20 +124,33 @@ static bool remove_tree(const char* path, int depth, sd_tree_stats_t* st, progre
     // of looping forever on the same entry.
     //
     // The batch is what keeps this linear; see CHILD_BATCH for the stack budget.
-    for (;;) {
-        char names[CHILD_BATCH][MAX_NAME];
+    //
+    // The batch and the child path live on the heap, not in this frame: the
+    // recursion goes MAX_DEPTH deep and its caller is the file server's 8 KB
+    // task, which a per-level 900 B of locals would overflow.
+    char (*names)[MAX_NAME] = (char(*)[MAX_NAME])malloc(CHILD_BATCH * MAX_NAME + MAX_PATH);
+    if (!names) {
+        ESP_LOGE(TAG, "out of memory deleting %s", path);
+        st->failed++;
+        return false;
+    }
+    char* child = (char*)names + CHILD_BATCH * MAX_NAME;
+    bool ok = true;
+    while (ok) {
         const int n = next_children(path, names, CHILD_BATCH);
         if (n == 0) break;  // empty, unreadable, or nothing usable left
-        for (int i = 0; i < n; i++) {
-            char child[MAX_PATH];
-            if (!join(path, names[i], child, sizeof(child))) {
+        for (int i = 0; i < n && ok; i++) {
+            if (!join(path, names[i], child, MAX_PATH)) {
                 ESP_LOGE(TAG, "path too long to delete: %s/%s", path, names[i]);
                 st->failed++;
-                return false;
+                ok = false;
+            } else if (!remove_tree(child, depth + 1, st, cb, ctx)) {
+                ok = false;
             }
-            if (!remove_tree(child, depth + 1, st, cb, ctx)) return false;
         }
     }
+    free(names);
+    if (!ok) return false;
 
     if (SD_MMC.rmdir(path)) {
         st->removed++;

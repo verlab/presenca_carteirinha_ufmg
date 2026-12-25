@@ -1,16 +1,19 @@
 #include "ui/ui.h"
 
 #include <lvgl.h>
+#include <stdio.h>
 
 #include "esp32-hal-log.h"
 #include "esp_timer.h"
 #include "audio/beeper.h"
 #include "storage/attendance_store.h"
 #include "ui/components/keyboard.h"
+#include "ui/components/progress.h"
 #include "ui/components/status_bar.h"
 #include "ui/components/toast.h"
 #include "ui/lvgl_fs_sd.h"
 #include "ui/screen_manager.h"
+#include "ui/sign_out.h"
 #include "ui/screens/scr_admin.h"
 #include "ui/screens/scr_about.h"
 #include "ui/screens/scr_class.h"
@@ -25,6 +28,7 @@
 #include "ui/screens/scr_students.h"
 #include "ui/theme/theme.h"
 #include "ui/ui_state.h"
+#include "services/class_update.h"
 #include "services/idle_service.h"
 
 static const char* UI_TAG = "ui";
@@ -63,6 +67,7 @@ void ui_init(void) {
     scr_mgr_show(SCREEN_IDLE, nullptr);
 
     lv_timer_create(att_checkpoint_cb, 5 * 60 * 1000, nullptr);
+    ui_auto_lock_init();
 }
 
 void ui_handle_event(const app_event_t* ev) {
@@ -90,6 +95,38 @@ void ui_handle_event(const app_event_t* ev) {
             // silence is exactly what made a stuck kiosk impossible to diagnose.
             ESP_LOGW(UI_TAG, "card %s ignored: no capture armed on screen %d", uid_hex,
                      (int)scr_mgr_current());
+            // A session is open but the professor has navigated away from the
+            // roll call: tell the student, or the tap looks like a dead reader.
+            // (Not on the kiosk, which disarms on purpose while a result shows.)
+            if (attendance_is_open() && scr_mgr_current() != SCREEN_KIOSK) {
+                beeper_error();
+                ui_toast_show("Presence NOT recorded - open the roll call first", false);
+            }
+            break;
+        }
+        case APP_EVENT_SESSION_OPENED: {
+            // The RTC schedule opened a session (services/session_service). Say
+            // so, and rebuild the class screens so the badge, the hub and the
+            // date picker stop showing "no session".
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Session opened by schedule: %s", ev->session.class_dir);
+            ui_toast_show(msg, true);
+            screen_id_t cur = scr_mgr_current();
+            if (cur == SCREEN_CLASS || cur == SCREEN_CLASSES) scr_mgr_show(cur, nullptr);
+            break;
+        }
+        case APP_EVENT_CLASS_UPDATE: {
+            // An update.tar arrived over WiFi (services/file_server). It blocks this
+            // thread while it writes, hence the overlay. Students are only appended,
+            // so whatever screen or session is open keeps working underneath.
+            activity_detected();
+            ui_progress_open("Updating a class");
+            class_update_status_t r = class_update_run(ui_progress_cb, nullptr);
+            ui_progress_close();
+            ui_toast_show(r.message, r.state == CLASS_UPDATE_DONE);
+            if (!r.enrolled && !r.turma_changed && !r.photos_written) break;
+            screen_id_t cur = scr_mgr_current();
+            if (cur == SCREEN_CLASS || cur == SCREEN_CLASSES) scr_mgr_show(cur, nullptr);
             break;
         }
         case APP_EVENT_CARD_COLLISION:

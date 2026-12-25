@@ -457,6 +457,9 @@ bool face_detection_running(void) { return s_running && !s_paused; }
 bool face_detection_model_unavailable(void) { return s_model_unavailable; }
 
 void face_detection_stop(void) {
+    // A picture asked for and not taken yet is no longer wanted: left pending, it
+    // would be taken by itself the next time the camera is opened.
+    s_capture_req = false;
     if (!s_running || s_paused) return;
     s_paused = true;              // the detection task idles on its next loop
     s_sensor.stream(false);       // sensor stops emitting frames
@@ -464,7 +467,7 @@ void face_detection_stop(void) {
     ESP_LOGI(TAG, "camera paused (pipeline kept warm)");
 }
 
-int face_detection_snapshot(uint8_t* dst, face_box_t* boxes, int max_boxes) {
+int face_detection_snapshot(uint8_t* dst, face_box_t* boxes, int max_boxes, uint32_t* frame_seq) {
     if (!s_st.lock || !dst) return -1;
     int n = -1;
     xSemaphoreTake(s_st.lock, portMAX_DELAY);
@@ -473,6 +476,15 @@ int face_detection_snapshot(uint8_t* dst, face_box_t* boxes, int max_boxes) {
         n = s_st.n_boxes < max_boxes ? s_st.n_boxes : max_boxes;
         if (boxes) memcpy(boxes, s_st.boxes, n * sizeof(face_box_t));
     }
+    if (frame_seq) *frame_seq = s_st.frame_count;
+    xSemaphoreGive(s_st.lock);
+    return n;
+}
+
+uint32_t face_detection_frame_count(void) {
+    if (!s_st.lock) return 0;
+    xSemaphoreTake(s_st.lock, portMAX_DELAY);
+    uint32_t n = s_st.frame_count;
     xSemaphoreGive(s_st.lock);
     return n;
 }

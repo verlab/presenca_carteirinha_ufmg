@@ -26,6 +26,11 @@ constexpr uint32_t THEME_SUCCESS_SOFT = 0xDFF6E7;
 constexpr uint32_t THEME_DANGER = 0xD64545;
 constexpr uint32_t THEME_WARNING = 0xE8890C;       // amber — info/alert accents
 constexpr uint32_t THEME_WARNING_SOFT = 0xFFEFD6;  // light orange callout fill
+// Darker shades for small TEXT on a light surface. The plain success/warning
+// colours are fills and accents: as 14 px text on white they are about 3.5:1
+// and 2.5:1, under the 4.5:1 that small text needs. These are about 5.5:1.
+constexpr uint32_t THEME_SUCCESS_TEXT = 0x157A40;
+constexpr uint32_t THEME_WARNING_TEXT = 0x9A5800;
 constexpr uint32_t THEME_ON_PRIMARY = 0xFFFFFF;
 constexpr uint32_t THEME_HEADER_SUBTITLE = 0xB8C0DC;
 // The dim behind a modal overlay. Every full-screen overlay uses this with a
@@ -84,11 +89,17 @@ lv_obj_t* ui_make_button(lv_obj_t* parent, const char* text, lv_style_t* style,
 // already fit don't need it.
 void ui_label_fit(lv_obj_t* label);
 
-// Case-insensitive substring test, the rule behind every "search by name or ID"
-// box (the enroll search and the student registry). Shared so the two screens
+// Substring test ignoring case and accents (the on-screen keyboard has none), the
+// rule behind every "search by name or ID" box (the enroll search and the student
+// registry). Shared so the two screens
 // cannot drift into filtering the same list differently. An empty needle
 // matches everything, which is what an empty search box should do.
 bool ui_text_contains(const char* hay, const char* needle);
+
+// ui_text_contains for a student id, which also matches with the separators
+// ignored on both sides: the search boxes use the numeric keypad, which cannot
+// type the dash in an id like "2023-0142".
+bool ui_id_contains(const char* id, const char* needle);
 
 // Adds the standard press feedback (darken + dim on LV_STATE_PRESSED) AND the
 // click beep to any clickable object. ui_make_button() already calls this; use

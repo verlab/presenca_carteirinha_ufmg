@@ -28,7 +28,7 @@ static_assert(PHOTO_SCALE_UNIT == LV_SCALE_NONE,
 // The FILE bound catches a long blocking SD read on the LVGL thread. Authored
 // avatars are 100x100 baseline JPEGs (~3-8 KB; see
 // docs/software/STUDENT_PHOTOS.md), so 64 KB is ~10x a legitimate one.
-static constexpr size_t AVATAR_MAX_BYTES = 64 * 1024;
+// (AVATAR_MAX_BYTES, app/photo_fit.h)
 
 // The PIXEL bound catches what the file expands to. avatar_decode() holds the
 // whole image at 2 bytes/px while it is on screen, and dimensions are free in a

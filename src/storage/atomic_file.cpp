@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 #include "esp32-hal-log.h"
+#include "storage/sd_write.h"
 
 static const char* TAG = "atomicfile";
 
@@ -57,12 +58,12 @@ bool atomic_file_write(const char* path, const uint8_t* data, size_t len, const 
                  tmp);
         return false;
     }
-    size_t written = len ? f.write(data, len) : 0;
+    const bool written = sd_write_all(f, data, len);
     f.close();
-    if (written != len) {
+    if (!written) {
         // A short write on FAT almost always means the card is full.
-        ESP_LOGE(TAG, "write %s: short write (%u of %u bytes) - SD card full?", what,
-                 (unsigned)written, (unsigned)len);
+        ESP_LOGE(TAG, "write %s: %u bytes did not reach the card - SD card full?", what,
+                 (unsigned)len);
         SD_MMC.remove(tmp);  // don't leave a truncated .tmp behind
         return false;
     }

@@ -79,7 +79,7 @@ jobs:
               # asset, and they must keep installing without one.
               gh release download "$tag" --repo "${{ github.repository }}" \
                 -p 'rfid-attendance-*-models.bin' \
-                -D _site/bins --clobber \
+                -D _site/firmware/bins --clobber \
                 || echo "note: $tag has no models bin (pre-flash-models release)"
             else
               echo "WARN: incomplete bins for $tag (skipped)"
